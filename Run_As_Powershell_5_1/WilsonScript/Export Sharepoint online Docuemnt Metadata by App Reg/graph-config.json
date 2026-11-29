@@ -1,0 +1,7 @@
+{
+  "tenantId": "8f24a7c7-7c1a-4cb7-984c-17a904ec8a01",
+  "clientId": "0465219b-2b52-4e5e-8b8c-5ed4cbf02b7b",
+  "clientSecret": "UwF8Q~dL2zqNv4Iinjflf9r6uWn46jtlz-iGdcWK",
+  "certificateThumbprint": "YOUR_CERT_THUMBPRINT_OR_REMOVE_IF_USING_SECRET",
+  "scope": "https://graph.microsoft.com/.default"
+}

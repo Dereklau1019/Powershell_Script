@@ -1,0 +1,14 @@
+{
+  "SharePoint": {
+    "TenantId": "8f24a7c7-7c1a-4cb7-984c-17a904ec8a01",
+    "ClientId": "c9588dd7-c372-4b6d-b439-989fa95303c8",
+    "ClientSecret": "iku8Q~AUXYUFLNDqZEm4RX66AtnsbtunYN_ykakO",
+    "SiteUrl": "https://pg6t.sharepoint.com/sites/MTR-iShare-Dev",
+    "ListName": "TestPostgreSQL_Data_v17"
+  },
+  "Data": {
+    "CsvPath": "C:\\Users\\User\\Desktop\\Project\\BSOL SPFx\\Run_As_Powershell\\Script\\Run_As_Powershell_5_1\\Sharepoint_Online_Script\\Csv_to_SPO_List_PS7_1\\data-3527.csv",
+    "LogPath": "C:\\Users\\User\\Desktop\\Project\\BSOL SPFx\\Run_As_Powershell\\Script\\Run_As_Powershell_5_1\\Sharepoint_Online_Script\\Csv_to_SPO_List_PS7_1\\Logs",
+    "BatchSize": 1000
+  }
+}
