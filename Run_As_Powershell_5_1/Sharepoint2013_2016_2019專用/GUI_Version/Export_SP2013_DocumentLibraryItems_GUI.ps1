@@ -350,10 +350,10 @@ function Resolve-BundledCsomPath([string]$Root) {
     }
     $dir = Join-Path $Root 'ISAPI_16'
     return [pscustomobject]@{
-        Name = 'ISAPI_16'
-        Client = (Join-Path $dir 'Microsoft.SharePoint.Client.dll')
+        Name    = 'ISAPI_16'
+        Client  = (Join-Path $dir 'Microsoft.SharePoint.Client.dll')
         Runtime = (Join-Path $dir 'Microsoft.SharePoint.Client.Runtime.dll')
-        Exists = $false
+        Exists  = $false
     }
 }
 $script:OriginalClient = '\\ISAPI\Microsoft.SharePoint.Client.dll'
@@ -369,19 +369,21 @@ if ($bundledCsom.Exists) {
     try {
         $bundledVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($script:LocalRuntime).FileVersion
         $btnUseLocalIsapi.ToolTip = "使用腳本同目錄的 $($script:LocalIsapiName)（Runtime $bundledVersion）"
-    } catch { }
-} else {
+    }
+    catch { }
+}
+else {
     $txtDllClient.Text = $script:OriginalClient
     $txtDllRuntime.Text = $script:OriginalRuntime
 }
 $txtSite.Text = 'http://sharepoint.com/sites/demo'
 $txtOutput.Text = 'C:\Users\User\Desktop\'
 $syncHash = [hashtable]::Synchronized(@{
-    LogLines = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
-    WorkerState = 'Idle'; WorkerMessage = ''; ProgressValue = 0; ProgressIndeterminate = $false
-    StatusMessage = '就緒'; CancelRequested = $false; Config = $null
-    AuthState = 'Idle'; AuthMessage = ''; AuthResult = $null; AuthCancelRequested = $false
-})
+        LogLines = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+        WorkerState = 'Idle'; WorkerMessage = ''; ProgressValue = 0; ProgressIndeterminate = $false
+        StatusMessage = '就緒'; CancelRequested = $false; Config = $null
+        AuthState = 'Idle'; AuthMessage = ''; AuthResult = $null; AuthCancelRequested = $false
+    })
 $script:CurrentPs = $null; $script:CurrentRs = $null; $script:AsyncResult = $null
 $script:AsyncEnded = $true; $script:WatchWorker = $false; $script:LastProgressMode = ''; $script:LastStatus = ''
 $script:AuthPs = $null; $script:AuthRs = $null; $script:AuthAsync = $null
@@ -649,9 +651,9 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
         $query.ListItemCollectionPosition = $position
         $items = $library.GetItems($query)
         if ($IncludeVersions) {
-            $ctx.Load($items, 'Include(Id, FileSystemObjectType, File, File.Versions, FieldValues)')
+            $ctx.Load($items)
         } else {
-            $ctx.Load($items, 'Include(Id, FileSystemObjectType, File, FieldValues)')
+            $ctx.Load($items)
         }
         Invoke-WithRetry { $ctx.ExecuteQuery() }
         $position = $items.ListItemCollectionPosition
@@ -837,10 +839,12 @@ function Show-WorkerResult {
     if ($finalState -eq 'Completed') {
         $prgMain.Value = 100; $txtStatus.Text = '完成'
         [System.Windows.MessageBox]::Show($window, $finalMessage, '完成', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
-    } elseif ($finalState -eq 'Cancelled') {
+    }
+    elseif ($finalState -eq 'Cancelled') {
         $txtStatus.Text = '已取消'
         [System.Windows.MessageBox]::Show($window, $finalMessage, '已取消', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
-    } else {
+    }
+    else {
         $txtStatus.Text = '發生錯誤'
         [System.Windows.MessageBox]::Show($window, $finalMessage, '發生錯誤', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error) | Out-Null
     }
@@ -914,7 +918,7 @@ function Get-SelectedLibraryNames {
         $name = [string]$child.Content
         if (-not [string]::IsNullOrWhiteSpace($name)) { [void]$names.Add($name) }
     }
-    return ,$names
+    return , $names
 }
 function Test-VisualInside($Source, $Parent) {
     $node = $Source
@@ -922,7 +926,8 @@ function Test-VisualInside($Source, $Parent) {
         if ($node -eq $Parent) { return $true }
         if (($node -is [System.Windows.Media.Visual]) -or ($node -is [System.Windows.Media.Media3D.Visual3D])) {
             $node = [System.Windows.Media.VisualTreeHelper]::GetParent($node)
-        } else {
+        }
+        else {
             $node = [System.Windows.LogicalTreeHelper]::GetParent($node)
         }
     }
@@ -944,23 +949,23 @@ function Set-LibraryChecks([bool]$Selected) {
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(150)
 $timer.Add_Tick({
-    Update-LogView
-    $status = [string]$syncHash.StatusMessage
-    if ($status -ne $script:LastStatus) { $txtStatus.Text = $status; $script:LastStatus = $status }
-    $indeterminate = [bool]$syncHash.ProgressIndeterminate
-    $mode = 'D'; if ($indeterminate) { $mode = 'I' }
-    if ($mode -ne $script:LastProgressMode) { $prgMain.IsIndeterminate = $indeterminate; $script:LastProgressMode = $mode }
-    if (-not $indeterminate) { $prgMain.Value = [double]$syncHash.ProgressValue }
-    Complete-WorkerIfFinished; Update-LogView
-    if ($script:WatchWorker -and $syncHash.WorkerState -ne 'Running' -and $syncHash.WorkerState -ne 'Idle') {
-        $script:WatchWorker = $false; Show-WorkerResult
-    }
-    if ($script:WatchAuth) { Complete-AuthIfFinished }
-    if ($script:WatchAuth -and $script:AuthEnded -and [string]$syncHash.AuthState -ne 'Running') {
-        $script:WatchAuth = $false
-        Show-AuthResult
-    }
-})
+        Update-LogView
+        $status = [string]$syncHash.StatusMessage
+        if ($status -ne $script:LastStatus) { $txtStatus.Text = $status; $script:LastStatus = $status }
+        $indeterminate = [bool]$syncHash.ProgressIndeterminate
+        $mode = 'D'; if ($indeterminate) { $mode = 'I' }
+        if ($mode -ne $script:LastProgressMode) { $prgMain.IsIndeterminate = $indeterminate; $script:LastProgressMode = $mode }
+        if (-not $indeterminate) { $prgMain.Value = [double]$syncHash.ProgressValue }
+        Complete-WorkerIfFinished; Update-LogView
+        if ($script:WatchWorker -and $syncHash.WorkerState -ne 'Running' -and $syncHash.WorkerState -ne 'Idle') {
+            $script:WatchWorker = $false; Show-WorkerResult
+        }
+        if ($script:WatchAuth) { Complete-AuthIfFinished }
+        if ($script:WatchAuth -and $script:AuthEnded -and [string]$syncHash.AuthState -ne 'Running') {
+            $script:WatchAuth = $false
+            Show-AuthResult
+        }
+    })
 $btnBrowseDllClient.Add_Click({ $p = Select-Dll '選擇 Microsoft.SharePoint.Client.dll'; if ($p) { $txtDllClient.Text = $p } })
 $btnBrowseDllRuntime.Add_Click({ $p = Select-Dll '選擇 Microsoft.SharePoint.Client.Runtime.dll'; if ($p) { $txtDllRuntime.Text = $p } })
 $btnUseLocalIsapi.Add_Click({ $txtDllClient.Text = $script:LocalClient; $txtDllRuntime.Text = $script:LocalRuntime })
@@ -1148,7 +1153,8 @@ function Start-SiteAuth {
         if ([string]::IsNullOrWhiteSpace($dllClient) -or [string]::IsNullOrWhiteSpace($dllRuntime)) { throw '請先指定兩份 SharePoint CSOM DLL。' }
         if (-not (Test-Path -LiteralPath $dllClient)) { throw "找不到 DLL：$dllClient" }
         if (-not (Test-Path -LiteralPath $dllRuntime)) { throw "找不到 DLL：$dllRuntime" }
-    } catch {
+    }
+    catch {
         [System.Windows.MessageBox]::Show($window, $_.Exception.Message, '無法驗證', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
         return
     }
@@ -1191,7 +1197,8 @@ function Start-SiteAuth {
         $script:AuthRs = $rs
         $script:AuthAsync = $ps.BeginInvoke()
         $script:WatchAuth = $true
-    } catch {
+    }
+    catch {
         $script:WatchAuth = $false
         $script:AuthEnded = $true
         $syncHash.AuthState = 'Failed'
@@ -1208,105 +1215,106 @@ function Start-SiteAuth {
     }
 }
 $btnCancel.Add_Click({
-    if ($script:WatchAuth -and $syncHash.WorkerState -ne 'Running') {
-        $syncHash.AuthCancelRequested = $true
-        $syncHash.StatusMessage = '正在取消驗證...'
-        $txtStatus.Text = '正在取消驗證...'
-        $script:LastStatus = '正在取消驗證...'
+        if ($script:WatchAuth -and $syncHash.WorkerState -ne 'Running') {
+            $syncHash.AuthCancelRequested = $true
+            $syncHash.StatusMessage = '正在取消驗證...'
+            $txtStatus.Text = '正在取消驗證...'
+            $script:LastStatus = '正在取消驗證...'
+            $btnCancel.IsEnabled = $false
+            if ($script:AuthPs) { try { $script:AuthPs.Stop() } catch {} }
+            return
+        }
+        $syncHash.CancelRequested = $true
+        $syncHash.StatusMessage = '正在取消，會在目前的批次查詢結束後停止...'
+        $txtStatus.Text = [string]$syncHash.StatusMessage
         $btnCancel.IsEnabled = $false
-        if ($script:AuthPs) { try { $script:AuthPs.Stop() } catch {} }
-        return
-    }
-    $syncHash.CancelRequested = $true
-    $syncHash.StatusMessage = '正在取消，會在目前的批次查詢結束後停止...'
-    $txtStatus.Text = [string]$syncHash.StatusMessage
-    $btnCancel.IsEnabled = $false
-    Write-LocalLog '已送出取消要求。' 'WARNING'
-})
+        Write-LocalLog '已送出取消要求。' 'WARNING'
+    })
 $txtSite.Add_TextChanged({
-    if (-not $script:AuthVerified) { return }
-    $current = ''
-    try { $current = Get-NormalizedSiteUrl $txtSite.Text } catch { $current = $txtSite.Text.Trim() }
-    if ($current -eq $script:AuthSiteUrl) { return }
-    $script:AuthVerified = $false
-    $script:AuthSiteUrl = ''
-    Reset-LibraryPicker '請先驗證網站'
-    $txtAuthResult.Text = '網站 URL 已變更，請重新驗證。'
-    $txtAuthResult.Foreground = [System.Windows.Media.Brushes]::DarkGoldenrod
-})
+        if (-not $script:AuthVerified) { return }
+        $current = ''
+        try { $current = Get-NormalizedSiteUrl $txtSite.Text } catch { $current = $txtSite.Text.Trim() }
+        if ($current -eq $script:AuthSiteUrl) { return }
+        $script:AuthVerified = $false
+        $script:AuthSiteUrl = ''
+        Reset-LibraryPicker '請先驗證網站'
+        $txtAuthResult.Text = '網站 URL 已變更，請重新驗證。'
+        $txtAuthResult.Foreground = [System.Windows.Media.Brushes]::DarkGoldenrod
+    })
 $btnAuthSite.Add_Click({ Start-SiteAuth })
 $btnLibSelectAll.Add_Click({ Set-LibraryChecks $true })
 $btnLibSelectNone.Add_Click({ Set-LibraryChecks $false })
 $tglLibraries.Add_Checked({
-    if (-not $tglLibraries.IsEnabled) { $tglLibraries.IsChecked = $false; return }
-    if (-not $popLibraries.IsOpen) { Open-LibraryPopup }
-})
+        if (-not $tglLibraries.IsEnabled) { $tglLibraries.IsChecked = $false; return }
+        if (-not $popLibraries.IsOpen) { Open-LibraryPopup }
+    })
 $tglLibraries.Add_Unchecked({ if ($popLibraries.IsOpen) { $popLibraries.IsOpen = $false } })
 $popLibraries.Add_Closed({ if ($tglLibraries.IsChecked) { $tglLibraries.IsChecked = $false } })
 $window.Add_PreviewMouseDown({
-    if (-not $popLibraries.IsOpen) { return }
-    $source = $_.OriginalSource -as [System.Windows.DependencyObject]
-    if ($source -and (Test-VisualInside $source $bdLibraryPopup)) { return }
-    if ($source -and (Test-VisualInside $source $tglLibraries)) { return }
-    $popLibraries.IsOpen = $false
-    $tglLibraries.IsChecked = $false
-})
+        if (-not $popLibraries.IsOpen) { return }
+        $source = $_.OriginalSource -as [System.Windows.DependencyObject]
+        if ($source -and (Test-VisualInside $source $bdLibraryPopup)) { return }
+        if ($source -and (Test-VisualInside $source $tglLibraries)) { return }
+        $popLibraries.IsOpen = $false
+        $tglLibraries.IsChecked = $false
+    })
 $window.Add_PreviewKeyDown({
-    if ($_.Key -eq 'Escape' -and $popLibraries.IsOpen) {
-        $popLibraries.IsOpen = $false
-        $tglLibraries.IsChecked = $false
-        $_.Handled = $true
-    }
-})
+        if ($_.Key -eq 'Escape' -and $popLibraries.IsOpen) {
+            $popLibraries.IsOpen = $false
+            $tglLibraries.IsChecked = $false
+            $_.Handled = $true
+        }
+    })
 $btnStart.Add_Click({
-    try {
-        if ($script:WatchAuth -or [string]$syncHash.AuthState -eq 'Running') { throw '網站驗證仍在進行，請稍候。' }
-        $siteUrl = Get-NormalizedSiteUrl $txtSite.Text
-        if (-not $script:AuthVerified -or $script:AuthSiteUrl -ne $siteUrl) { throw '請先按「驗證連線」，確認目前 Windows 帳戶可以連接此網站。' }
-        $picked = Get-SelectedLibraryNames
-        if ($picked.Count -eq 0) { throw '請至少選擇一個文件庫。' }
-        $batch = Convert-ToPositiveInt $txtBatch.Text '每批項目數' $true
-        $retries = Convert-ToPositiveInt $txtRetries.Text '失敗重試次數' $true
-        $verLimit = Convert-ToPositiveInt $txtVersions.Text '版本上限' $false
-        if ([string]::IsNullOrWhiteSpace($txtOutput.Text) -or [string]::IsNullOrWhiteSpace($txtDllClient.Text) -or [string]::IsNullOrWhiteSpace($txtDllRuntime.Text)) {
-            throw '請填寫兩份 CSOM DLL，以及輸出資料夾。'
+        try {
+            if ($script:WatchAuth -or [string]$syncHash.AuthState -eq 'Running') { throw '網站驗證仍在進行，請稍候。' }
+            $siteUrl = Get-NormalizedSiteUrl $txtSite.Text
+            if (-not $script:AuthVerified -or $script:AuthSiteUrl -ne $siteUrl) { throw '請先按「驗證連線」，確認目前 Windows 帳戶可以連接此網站。' }
+            $picked = Get-SelectedLibraryNames
+            if ($picked.Count -eq 0) { throw '請至少選擇一個文件庫。' }
+            $batch = Convert-ToPositiveInt $txtBatch.Text '每批項目數' $true
+            $retries = Convert-ToPositiveInt $txtRetries.Text '失敗重試次數' $true
+            $verLimit = Convert-ToPositiveInt $txtVersions.Text '版本上限' $false
+            if ([string]::IsNullOrWhiteSpace($txtOutput.Text) -or [string]::IsNullOrWhiteSpace($txtDllClient.Text) -or [string]::IsNullOrWhiteSpace($txtDllRuntime.Text)) {
+                throw '請填寫兩份 CSOM DLL，以及輸出資料夾。'
+            }
+            $popLibraries.IsOpen = $false
+            $tglLibraries.IsChecked = $false
+            $targetLibs = $picked.ToArray()
+            $syncHash.CancelRequested = $false
+            $syncHash.WorkerState = 'Running'
+            $syncHash.WorkerMessage = ''
+            $syncHash.ProgressValue = 0
+            $syncHash.ProgressIndeterminate = $true
+            $syncHash.StatusMessage = '準備開始...'
+            $syncHash.Config = @{
+                DllClient = $txtDllClient.Text.Trim(); DllRuntime = $txtDllRuntime.Text.Trim()
+                SiteUrls = @($script:AuthSiteUrl); OutputFolder = $txtOutput.Text.Trim()
+                BatchSize = $batch; MaxRetries = $retries
+                IncludeVersions = [bool]$chkVersions.IsChecked
+                VersionsLimit = $verLimit; TargetLibraryNames = $targetLibs
+            }
+            $formRoot.IsEnabled = $false; $btnStart.IsEnabled = $false; $btnCancel.IsEnabled = $true
+            $script:WatchWorker = $true; $prgMain.Value = 0
+            Write-LocalLog '開始匯出文件庫項目。' 'INFO'
+            Start-BackgroundWorker
         }
-        $popLibraries.IsOpen = $false
-        $tglLibraries.IsChecked = $false
-        $targetLibs = $picked.ToArray()
-        $syncHash.CancelRequested = $false
-        $syncHash.WorkerState = 'Running'
-        $syncHash.WorkerMessage = ''
-        $syncHash.ProgressValue = 0
-        $syncHash.ProgressIndeterminate = $true
-        $syncHash.StatusMessage = '準備開始...'
-        $syncHash.Config = @{
-            DllClient = $txtDllClient.Text.Trim(); DllRuntime = $txtDllRuntime.Text.Trim()
-            SiteUrls = @($script:AuthSiteUrl); OutputFolder = $txtOutput.Text.Trim()
-            BatchSize = $batch; MaxRetries = $retries
-            IncludeVersions = [bool]$chkVersions.IsChecked
-            VersionsLimit = $verLimit; TargetLibraryNames = $targetLibs
+        catch {
+            $script:WatchWorker = $false
+            $formRoot.IsEnabled = $true; $btnStart.IsEnabled = $true; $btnCancel.IsEnabled = $false
+            $syncHash.WorkerState = 'Idle'; $syncHash.ProgressIndeterminate = $false
+            [System.Windows.MessageBox]::Show($window, $_.Exception.Message, '無法開始', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
         }
-        $formRoot.IsEnabled = $false; $btnStart.IsEnabled = $false; $btnCancel.IsEnabled = $true
-        $script:WatchWorker = $true; $prgMain.Value = 0
-        Write-LocalLog '開始匯出文件庫項目。' 'INFO'
-        Start-BackgroundWorker
-    } catch {
-        $script:WatchWorker = $false
-        $formRoot.IsEnabled = $true; $btnStart.IsEnabled = $true; $btnCancel.IsEnabled = $false
-        $syncHash.WorkerState = 'Idle'; $syncHash.ProgressIndeterminate = $false
-        [System.Windows.MessageBox]::Show($window, $_.Exception.Message, '無法開始', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
-    }
-})
+    })
 $window.Add_Closed({
-    try { $timer.Stop() } catch {}
-    $syncHash.CancelRequested = $true
-    $script:WatchAuth = $false
-    if ($script:CurrentPs) { try { $script:CurrentPs.Stop() } catch {}; try { $script:CurrentPs.Dispose() } catch {} }
-    if ($script:CurrentRs) { try { $script:CurrentRs.Close() } catch {}; try { $script:CurrentRs.Dispose() } catch {} }
-    if ($script:AuthPs) { try { $script:AuthPs.Stop() } catch {}; try { $script:AuthPs.Dispose() } catch {} }
-    if ($script:AuthRs) { try { $script:AuthRs.Close() } catch {}; try { $script:AuthRs.Dispose() } catch {} }
-})
+        try { $timer.Stop() } catch {}
+        $syncHash.CancelRequested = $true
+        $script:WatchAuth = $false
+        if ($script:CurrentPs) { try { $script:CurrentPs.Stop() } catch {}; try { $script:CurrentPs.Dispose() } catch {} }
+        if ($script:CurrentRs) { try { $script:CurrentRs.Close() } catch {}; try { $script:CurrentRs.Dispose() } catch {} }
+        if ($script:AuthPs) { try { $script:AuthPs.Stop() } catch {}; try { $script:AuthPs.Dispose() } catch {} }
+        if ($script:AuthRs) { try { $script:AuthRs.Close() } catch {}; try { $script:AuthRs.Dispose() } catch {} }
+    })
 if ($env:GUI_SELFTEST -eq '1') {
     $names = [regex]::Matches($xaml, 'x:Name="([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
     $missing = New-Object System.Collections.Generic.List[string]
@@ -1347,7 +1355,8 @@ if ($env:GUI_SELFTEST -eq '1') {
                 $probe = New-Object Microsoft.SharePoint.Client.ClientContext('http://sharepoint.example/sites/demo')
                 $probe.Dispose()
             }
-        } finally {
+        }
+        finally {
             if (Test-Path -LiteralPath $selfTestRoot) { Remove-Item -LiteralPath $selfTestRoot -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
