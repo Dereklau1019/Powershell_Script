@@ -4,7 +4,7 @@
   Export_SP2013_DocumentLibraryItems 的 WPF GUI 版本（Windows PowerShell 5.1）。
 .DESCRIPTION
   架構對應：
-  - CSOM DLL 路徑            -> TxtDllClient / TxtDllRuntime（可瀏覽、可改用同目錄 ISAPI）
+  - CSOM DLL 路徑            -> TxtDllClient / TxtDllRuntime（可瀏覽；同目錄優先 ISAPI_16）
   - $siteUrls                -> TxtSite（單一網站；需先以目前 Windows 帳戶驗證連線）
   - $outputFolder            -> TxtOutputFolder
   - $batchSize               -> TxtBatchSize
@@ -19,6 +19,9 @@
     powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File ".\Export_SP2013_DocumentLibraryItems_掃瞄及輸出_GUI.ps1"
   非 Windows PowerShell 5.1 STA 時會自動重新開啟。
   不需要本機系統管理員；帳戶需能讀取 SharePoint 文件庫，並可寫入輸出資料夾。
+  從網際網路或 ZIP 複製的 CSOM DLL 若仍有 Zone.Identifier，Windows PowerShell 5.1 會以
+  HRESULT 0x80131515 拒絕載入。腳本會先解除封鎖；若 DLL 在網路路徑或無法解除封鎖，改從本機快取載入。
+  同目錄 DLL 優先使用 ISAPI_16，其次 ISAPI、ISAPI_15。
   開啟歷史版本會明顯變慢。取消會在目前這一批 ExecuteQuery 結束後停止，已寫入的 CSV 會保留。
 #>
 # $PSScriptRoot / $PSCommandPath 在 -File 以外的啟動方式（例如 Invoke-Expression）會是空字串。
@@ -336,13 +339,41 @@ $btnClearLog = Get-Ctrl 'BtnClearLog'
 $prgMain = Get-Ctrl 'PrgMain'
 $txtStatus = Get-Ctrl 'TxtStatus'
 $txtLog = Get-Ctrl 'TxtLog'
+function Resolve-BundledCsomPath([string]$Root) {
+    foreach ($name in @('ISAPI_16', 'ISAPI', 'ISAPI_15')) {
+        $dir = Join-Path $Root $name
+        $client = Join-Path $dir 'Microsoft.SharePoint.Client.dll'
+        $runtime = Join-Path $dir 'Microsoft.SharePoint.Client.Runtime.dll'
+        if ((Test-Path -LiteralPath $client) -and (Test-Path -LiteralPath $runtime)) {
+            return [pscustomobject]@{ Name = $name; Client = $client; Runtime = $runtime; Exists = $true }
+        }
+    }
+    $dir = Join-Path $Root 'ISAPI_16'
+    return [pscustomobject]@{
+        Name = 'ISAPI_16'
+        Client = (Join-Path $dir 'Microsoft.SharePoint.Client.dll')
+        Runtime = (Join-Path $dir 'Microsoft.SharePoint.Client.Runtime.dll')
+        Exists = $false
+    }
+}
 $script:OriginalClient = '\\ISAPI\Microsoft.SharePoint.Client.dll'
 $script:OriginalRuntime = '\\ISAPI\Microsoft.SharePoint.Client.Runtime.dll'
-$localIsapi = Join-Path $script:GuiScriptRoot 'ISAPI'
-$script:LocalClient = Join-Path $localIsapi 'Microsoft.SharePoint.Client.dll'
-$script:LocalRuntime = Join-Path $localIsapi 'Microsoft.SharePoint.Client.Runtime.dll'
-$txtDllClient.Text = $script:OriginalClient
-$txtDllRuntime.Text = $script:OriginalRuntime
+$bundledCsom = Resolve-BundledCsomPath $script:GuiScriptRoot
+$script:LocalClient = [string]$bundledCsom.Client
+$script:LocalRuntime = [string]$bundledCsom.Runtime
+$script:LocalIsapiName = [string]$bundledCsom.Name
+$btnUseLocalIsapi.Content = '改用同目錄 ' + $script:LocalIsapiName
+if ($bundledCsom.Exists) {
+    $txtDllClient.Text = $script:LocalClient
+    $txtDllRuntime.Text = $script:LocalRuntime
+    try {
+        $bundledVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($script:LocalRuntime).FileVersion
+        $btnUseLocalIsapi.ToolTip = "使用腳本同目錄的 $($script:LocalIsapiName)（Runtime $bundledVersion）"
+    } catch { }
+} else {
+    $txtDllClient.Text = $script:OriginalClient
+    $txtDllRuntime.Text = $script:OriginalRuntime
+}
 $txtSite.Text = 'http://sharepoint.com/sites/demo'
 $txtOutput.Text = 'C:\Users\User\Desktop\'
 $syncHash = [hashtable]::Synchronized(@{
@@ -370,7 +401,171 @@ function Convert-ToPositiveInt([string]$Text, [string]$Label, [bool]$Required) {
     if (-not [int]::TryParse($Text.Trim(), [ref]$n) -or $n -le 0) { throw "$Label 必須是大於 0 的整數。" }
     return $n
 }
-$workerScript = @'
+$script:CsomLoaderSource = @'
+# 載入 SharePoint CSOM。DLL 若來自網際網路或 ZIP，會帶 Zone.Identifier。
+# Windows PowerShell 5.1 / .NET Framework 會因此擲回 HRESULT 0x80131515，
+# 而且同一個 AppDomain 在 Add-Type 失敗後不能再重試該組件，所以必須先解除封鎖。
+# UNC、網路磁碟，或無法解除封鎖時，改以不含封鎖標記的位元組複製到本機快取再載入。
+function Test-NetworkAssemblyPath([string]$FullPath) {
+    if ([string]::IsNullOrWhiteSpace($FullPath)) { return $false }
+    if ($FullPath.StartsWith('\\')) { return $true }
+    try {
+        $root = [System.IO.Path]::GetPathRoot($FullPath)
+        if ([string]::IsNullOrWhiteSpace($root)) { return $false }
+        $drive = New-Object System.IO.DriveInfo($root)
+        return ($drive.DriveType -eq [System.IO.DriveType]::Network)
+    } catch {
+        return $false
+    }
+}
+function Test-AssemblyZoneIdentifier([string]$LiteralPath) {
+    try {
+        $content = @(Get-Content -LiteralPath $LiteralPath -Stream Zone.Identifier -ErrorAction Stop)
+        return ($content.Count -gt 0)
+    } catch {
+        return $false
+    }
+}
+function Clear-CsomDirectoryZone([string]$DirectoryPath) {
+    $removed = New-Object System.Collections.Generic.List[string]
+    $blocked = New-Object System.Collections.Generic.List[string]
+    $dlls = @(Get-ChildItem -LiteralPath $DirectoryPath -Filter *.dll -File -ErrorAction SilentlyContinue)
+    foreach ($dll in $dlls) {
+        if (-not (Test-AssemblyZoneIdentifier $dll.FullName)) { continue }
+        try { Unblock-File -LiteralPath $dll.FullName -ErrorAction Stop } catch { }
+        if (Test-AssemblyZoneIdentifier $dll.FullName) {
+            try { Remove-Item -LiteralPath $dll.FullName -Stream Zone.Identifier -ErrorAction Stop } catch { }
+        }
+        if (Test-AssemblyZoneIdentifier $dll.FullName) { [void]$blocked.Add($dll.Name) }
+        else { [void]$removed.Add($dll.Name) }
+    }
+    return [pscustomobject]@{ Removed = $removed; Blocked = $blocked }
+}
+function New-CsomCacheDirectory([string]$HashName) {
+    $roots = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { [void]$roots.Add((Join-Path $env:LOCALAPPDATA 'SharePointCsomCache')) }
+    if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { [void]$roots.Add((Join-Path $env:TEMP 'SharePointCsomCache')) }
+    $errors = New-Object System.Collections.Generic.List[string]
+    foreach ($root in $roots) {
+        $cacheDir = Join-Path $root $HashName
+        try {
+            if (-not (Test-Path -LiteralPath $cacheDir)) {
+                New-Item -ItemType Directory -Path $cacheDir -Force -ErrorAction Stop | Out-Null
+            }
+            $probe = Join-Path $cacheDir '.write-probe'
+            [System.IO.File]::WriteAllText($probe, 'ok')
+            Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+            return $cacheDir
+        } catch {
+            [void]$errors.Add($_.Exception.Message)
+        }
+    }
+    throw ("無法建立本機 DLL 快取目錄。{0}" -f ($errors -join ' '))
+}
+function Copy-CsomDirectoryToLocalCache([string]$SourceFile) {
+    $folder = [System.IO.Path]::GetDirectoryName($SourceFile)
+    $dlls = @(Get-ChildItem -LiteralPath $folder -Filter *.dll -File | Sort-Object Name)
+    if ($dlls.Count -eq 0) { throw "資料夾內沒有 DLL：$folder" }
+    $signature = New-Object System.Text.StringBuilder
+    [void]$signature.AppendLine($folder.ToLowerInvariant())
+    foreach ($dll in $dlls) {
+        [void]$signature.AppendLine(('{0}|{1}|{2}' -f $dll.Name.ToLowerInvariant(), $dll.Length, $dll.LastWriteTimeUtc.Ticks))
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($signature.ToString()))
+        $hash = ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').Substring(0, 16).ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+    $cacheDir = New-CsomCacheDirectory $hash
+    foreach ($dll in $dlls) {
+        $dest = Join-Path $cacheDir $dll.Name
+        $needsCopy = -not (Test-Path -LiteralPath $dest)
+        if (-not $needsCopy) {
+            $existing = Get-Item -LiteralPath $dest
+            if ($existing.Length -ne $dll.Length) { $needsCopy = $true }
+        }
+        if ($needsCopy) {
+            [System.IO.File]::WriteAllBytes($dest, [System.IO.File]::ReadAllBytes($dll.FullName))
+        }
+        try { Unblock-File -LiteralPath $dest -ErrorAction SilentlyContinue } catch { }
+        if (Test-AssemblyZoneIdentifier $dest) {
+            try { Remove-Item -LiteralPath $dest -Stream Zone.Identifier -ErrorAction Stop } catch { }
+        }
+        if (Test-AssemblyZoneIdentifier $dest) {
+            throw "本機快取仍被標示為網路來源，無法安全載入：$dest"
+        }
+    }
+    return (Join-Path $cacheDir ([System.IO.Path]::GetFileName($SourceFile)))
+}
+function Test-RemoteAssemblyLoadError($ErrorRecord) {
+    $ex = $null
+    if ($ErrorRecord -and $ErrorRecord.Exception) { $ex = $ErrorRecord.Exception }
+    while ($null -ne $ex) {
+        $text = [string]$ex.Message
+        if ($text -match '80131515|loadFromRemoteSources|network location') { return $true }
+        $ex = $ex.InnerException
+    }
+    return $false
+}
+function Add-TrustedCsomAssembly([string]$Path, [string]$LogCommand) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { throw "找不到 DLL：$Path" }
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $assemblyName = [System.IO.Path]::GetFileNameWithoutExtension($full)
+    foreach ($asm in [AppDomain]::CurrentDomain.GetAssemblies()) {
+        try {
+            if ($asm.GetName().Name -eq $assemblyName) {
+                if ($LogCommand) { & $LogCommand ("組件已載入，略過：{0}（{1}）" -f $assemblyName, $asm.GetName().Version) 'INFO' }
+                return
+            }
+        } catch { }
+    }
+    $folder = [System.IO.Path]::GetDirectoryName($full)
+    $zoneState = Clear-CsomDirectoryZone $folder
+    if ($zoneState.Removed.Count -gt 0 -and $LogCommand) {
+        & $LogCommand ("已解除 DLL 的網際網路封鎖標記，以避免 0x80131515：{0}" -f $folder) 'INFO'
+    }
+    $loadPath = $full
+    $stillRemote = (Test-NetworkAssemblyPath $full) -or ($zoneState.Blocked.Count -gt 0) -or (Test-AssemblyZoneIdentifier $full)
+    if ($zoneState.Blocked.Count -gt 0 -and $LogCommand) {
+        & $LogCommand ("以下 DLL 無法解除網路封鎖，將改走本機快取：{0}" -f ($zoneState.Blocked -join ", ")) "WARNING"
+    }
+    if ($stillRemote) {
+        $loadPath = Copy-CsomDirectoryToLocalCache $full
+        if ($LogCommand) { & $LogCommand ("DLL 位於網路路徑或無法解除封鎖，已改從本機快取載入：{0}" -f $loadPath) 'INFO' }
+    }
+    try {
+        Add-Type -Path $loadPath -ErrorAction Stop
+    } catch {
+        if (Test-RemoteAssemblyLoadError $_) {
+            throw ("無法載入 SharePoint DLL（HRESULT 0x80131515）。.NET Framework 拒絕載入被標示為網路來源的組件。請將 DLL 複製到本機磁碟，或確認可以解除檔案封鎖。路徑：{0}。{1}" -f $loadPath, $_.Exception.Message)
+        }
+        throw
+    }
+    $fileVersion = ''
+    try { $fileVersion = [string]([System.Diagnostics.FileVersionInfo]::GetVersionInfo($loadPath).FileVersion) } catch { $fileVersion = '' }
+    if ($LogCommand) {
+        if ($fileVersion) { & $LogCommand ("已載入：{0}（檔案版本 {1}）" -f $loadPath, $fileVersion) 'INFO' }
+        else { & $LogCommand ("已載入：{0}" -f $loadPath) 'INFO' }
+    }
+}
+function Assert-MatchingCsomVersion([string]$RuntimePath, [string]$ClientPath, [string]$LogCommand) {
+    $runtimeInfo = $null
+    $clientInfo = $null
+    try { $runtimeInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($RuntimePath) } catch { return }
+    try { $clientInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($ClientPath) } catch { return }
+    if ($runtimeInfo.FileMajorPart -le 0 -or $clientInfo.FileMajorPart -le 0) { return }
+    if ($runtimeInfo.FileMajorPart -ne $clientInfo.FileMajorPart) {
+        throw ("CSOM DLL 主版本不一致：Runtime {0}，Client {1}。請改用同一套 ISAPI（例如全部使用 ISAPI_16）。" -f $runtimeInfo.FileVersion, $clientInfo.FileVersion)
+    }
+    if ($runtimeInfo.FileVersion -ne $clientInfo.FileVersion -and $LogCommand) {
+        & $LogCommand ("CSOM 檔案版本不同：Runtime {0}，Client {1}。建議使用同一套 ISAPI。" -f $runtimeInfo.FileVersion, $clientInfo.FileVersion) 'WARNING'
+    }
+}
+'@
+. ([scriptblock]::Create($script:CsomLoaderSource))
+$workerScript = $script:CsomLoaderSource + "`n" + @'
 $ErrorActionPreference = 'Continue'
 function Write-UiLog {
     param([string]$Message, [string]$Level)
@@ -390,18 +585,7 @@ function Log-Message($message, $level, $color) {
     if ($script:logFile) { Add-Content -Path $script:logFile -Value $formattedMessage -Encoding UTF8 }
 }
 function Add-CsomAssembly([string]$path) {
-    if (-not (Test-Path -LiteralPath $path)) { throw "找不到 DLL：$path" }
-    $full = [System.IO.Path]::GetFullPath($path)
-    foreach ($asm in [AppDomain]::CurrentDomain.GetAssemblies()) {
-        try {
-            if ($asm.Location -and ([string]::Compare($asm.Location, $full, $true) -eq 0)) {
-                Write-UiLog "組件已載入，略過：$full" 'INFO'
-                return
-            }
-        } catch {}
-    }
-    Add-Type -Path $full
-    Write-UiLog "已載入：$full" 'INFO'
+    Add-TrustedCsomAssembly -Path $path -LogCommand 'Write-UiLog'
 }
 function Escape-CsvValue($value) {
     if ($null -eq $value) { return '' }
@@ -523,6 +707,7 @@ try {
     $dateSuffix = Get-Date -Format 'yyyyMMdd_HHmmss'
     $syncHash.ProgressIndeterminate = $true
     $syncHash.StatusMessage = '正在載入 SharePoint CSOM...'
+    Assert-MatchingCsomVersion ([string]$cfg.DllRuntime) ([string]$cfg.DllClient) 'Write-UiLog'
     Add-CsomAssembly ([string]$cfg.DllRuntime)
     Add-CsomAssembly ([string]$cfg.DllClient)
     if (-not (Test-Path -LiteralPath $outputFolder)) {
@@ -782,7 +967,7 @@ $btnUseLocalIsapi.Add_Click({ $txtDllClient.Text = $script:LocalClient; $txtDllR
 $btnUseOriginalIsapi.Add_Click({ $txtDllClient.Text = $script:OriginalClient; $txtDllRuntime.Text = $script:OriginalRuntime })
 $btnBrowseOutput.Add_Click({ $p = Select-Folder '選擇報表輸出資料夾' $txtOutput.Text; if ($p) { $txtOutput.Text = $p } })
 $btnClearLog.Add_Click({ $txtLog.Clear() })
-$authScript = @'
+$authScript = $script:CsomLoaderSource + "`n" + @'
 $ErrorActionPreference = 'Stop'
 function Write-AuthLog([string]$Message, [string]$Level) {
     if (-not $Level) { $Level = 'INFO' }
@@ -805,20 +990,14 @@ function Get-ErrorChain($errorRecord) {
     return ($parts -join ' ')
 }
 function Import-CsomAssembly([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path)) { throw "找不到 DLL：$Path" }
-    $full = [System.IO.Path]::GetFullPath($Path)
-    foreach ($asm in [AppDomain]::CurrentDomain.GetAssemblies()) {
-        try {
-            if ($asm.Location -and ([string]::Compare($asm.Location, $full, $true) -eq 0)) { return }
-        } catch {}
-    }
-    Add-Type -Path $full
+    Add-TrustedCsomAssembly -Path $Path -LogCommand 'Write-AuthLog'
 }
 $ctx = $null
 try {
     $syncHash.StatusMessage = '正在驗證網站連線...'
     $syncHash.ProgressIndeterminate = $true
     Write-AuthLog ("開始驗證：" + $authSiteUrl + "（目前 Windows 帳戶）") 'INFO'
+    Assert-MatchingCsomVersion $authDllRuntime $authDllClient 'Write-AuthLog'
     Import-CsomAssembly $authDllRuntime
     Import-CsomAssembly $authDllClient
     $ctx = New-Object Microsoft.SharePoint.Client.ClientContext($authSiteUrl)
@@ -1149,6 +1328,29 @@ if ($env:GUI_SELFTEST -eq '1') {
     if ($picked.Count -ne 1 -or [string]$picked[0] -ne 'Library A') { throw '文件庫複選結果不正確。' }
     Reset-LibraryPicker '請先驗證網站'
     if ($pnlLibraries.Children.Count -ne 0 -or $tglLibraries.IsEnabled) { throw '文件庫清單未正確重設。' }
+    if ($isWindowsPowerShell) {
+        $selfTestRoot = Join-Path $env:TEMP 'csom-gui-selftest'
+        if (Test-Path -LiteralPath $selfTestRoot) { Remove-Item -LiteralPath $selfTestRoot -Recurse -Force }
+        New-Item -ItemType Directory -Path $selfTestRoot | Out-Null
+        try {
+            if ((Test-Path -LiteralPath $script:LocalRuntime) -and (Test-Path -LiteralPath $script:LocalClient)) {
+                $copyRuntime = Join-Path $selfTestRoot 'Microsoft.SharePoint.Client.Runtime.dll'
+                $copyClient = Join-Path $selfTestRoot 'Microsoft.SharePoint.Client.dll'
+                Copy-Item -LiteralPath $script:LocalRuntime -Destination $copyRuntime -Force
+                Copy-Item -LiteralPath $script:LocalClient -Destination $copyClient -Force
+                Assert-MatchingCsomVersion $copyRuntime $copyClient $null
+                Add-TrustedCsomAssembly -Path $copyRuntime
+                Add-TrustedCsomAssembly -Path $copyClient
+                $expectedMajor = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($copyRuntime).FileMajorPart
+                $loadedMajor = [Microsoft.SharePoint.Client.ClientContext].Assembly.GetName().Version.Major
+                if ($loadedMajor -ne $expectedMajor) { throw ("CSOM 組件版本不符，檔案主版本 {0}，已載入 {1}。" -f $expectedMajor, $loadedMajor) }
+                $probe = New-Object Microsoft.SharePoint.Client.ClientContext('http://sharepoint.example/sites/demo')
+                $probe.Dispose()
+            }
+        } finally {
+            if (Test-Path -LiteralPath $selfTestRoot) { Remove-Item -LiteralPath $selfTestRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
     Write-Output 'SELFTEST_OK'; $window.Close(); return
 }
 $timer.Start(); $null = $window.ShowDialog()
