@@ -5,6 +5,7 @@
 .DESCRIPTION
   架構對應：
   - CSOM DLL 路徑            -> TxtDllClient / TxtDllRuntime（可瀏覽；同目錄優先 ISAPI_16）
+  - config.json              -> 預設載入 DLL、網站 URL、輸出資料夾、每批項目數、失敗重試次數、版本上限；畫面可改後儲存
   - $siteUrls                -> TxtSite（單一網站；需先以目前 Windows 帳戶驗證連線）
   - $outputFolder            -> TxtOutputFolder
   - $batchSize               -> TxtBatchSize
@@ -22,7 +23,9 @@
   從網際網路或 ZIP 複製的 CSOM DLL 若仍有 Zone.Identifier，Windows PowerShell 5.1 會以
   HRESULT 0x80131515 拒絕載入。腳本會先解除封鎖；若 DLL 在網路路徑或無法解除封鎖，改從本機快取載入。
   同目錄 DLL 優先使用 ISAPI_16，其次 ISAPI、ISAPI_15。
-  開啟歷史版本會明顯變慢。取消會在目前這一批 ExecuteQuery 結束後停止，已寫入的 CSV 會保留。
+  紅框設定預設讀取腳本同目錄 config.json。畫面仍可修改，按「儲存設定」寫回；「重新載入」會捨棄未儲存的修改。
+  開啟歷史版本會明顯變慢。歷史版本必須先載入 ListItem.Versions，否則會出現 collection has not been initialized。
+  取消會在目前這一批 ExecuteQuery 結束後停止，已寫入的 CSV 會保留。
 #>
 # $PSScriptRoot / $PSCommandPath 在 -File 以外的啟動方式（例如 Invoke-Expression）會是空字串。
 # Join-Path 不接受空的 Path，因此先解析腳本位置，再組合同目錄 ISAPI 與 STA 重新啟動參數。
@@ -284,6 +287,8 @@ $xaml = @"
         <Button x:Name="BtnStart" Content="開始執行" Style="{StaticResource PrimaryButton}"/>
         <Button x:Name="BtnCancel" Content="取消" Style="{StaticResource SecondaryButton}" IsEnabled="False"/>
         <Button x:Name="BtnClearLog" Content="清除日誌" Style="{StaticResource SecondaryButton}"/>
+        <Button x:Name="BtnSaveConfig" Content="儲存設定" Style="{StaticResource SecondaryButton}" ToolTip="把 DLL、網站 URL、輸出資料夾、每批項目數、失敗重試次數與版本上限寫入同目錄 config.json"/>
+        <Button x:Name="BtnReloadConfig" Content="重新載入" Style="{StaticResource SecondaryButton}" ToolTip="重新讀取 config.json，未儲存的修改會被覆蓋"/>
       </StackPanel>
       <ProgressBar x:Name="PrgMain" Grid.Row="1" Height="8" Minimum="0" Maximum="100" Foreground="#0067C0" Background="#E5E5E5" BorderThickness="0" Margin="0,0,0,6"/>
       <TextBlock x:Name="TxtStatus" Grid.Row="2" Foreground="#5F5F5F" Text="就緒"/>
@@ -336,6 +341,9 @@ $btnBrowseOutput = Get-Ctrl 'BtnBrowseOutput'
 $btnStart = Get-Ctrl 'BtnStart'
 $btnCancel = Get-Ctrl 'BtnCancel'
 $btnClearLog = Get-Ctrl 'BtnClearLog'
+$btnSaveConfig = Get-Ctrl 'BtnSaveConfig'
+$btnReloadConfig = Get-Ctrl 'BtnReloadConfig'
+$script:GuiConfigPath = Join-Path $script:GuiScriptRoot 'config.json'
 $prgMain = Get-Ctrl 'PrgMain'
 $txtStatus = Get-Ctrl 'TxtStatus'
 $txtLog = Get-Ctrl 'TxtLog'
@@ -403,6 +411,87 @@ function Convert-ToPositiveInt([string]$Text, [string]$Label, [bool]$Required) {
     if (-not [int]::TryParse($Text.Trim(), [ref]$n) -or $n -le 0) { throw "$Label 必須是大於 0 的整數。" }
     return $n
 }
+
+function Set-ConfigTextBox($Box, $Config, [string]$Name) {
+    if ($null -eq $Config) { return }
+    $prop = $Config.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return }
+    if ($null -eq $prop.Value) { $Box.Text = ''; return }
+    $Box.Text = [string]$prop.Value
+}
+function Import-GuiConfigIntoUi {
+    if ([string]::IsNullOrWhiteSpace($script:GuiConfigPath)) {
+        $script:GuiConfigPath = Join-Path $script:GuiScriptRoot 'config.json'
+    }
+    if (-not (Test-Path -LiteralPath $script:GuiConfigPath)) {
+        Write-LocalLog ("找不到 config.json，使用內建預設值。預期路徑：" + $script:GuiConfigPath) 'WARNING'
+        return
+    }
+    try {
+        $raw = [System.IO.File]::ReadAllText($script:GuiConfigPath)
+        if ([string]::IsNullOrWhiteSpace($raw)) { throw 'config.json 是空的。' }
+        $cfg = $raw | ConvertFrom-Json
+    }
+    catch {
+        Write-LocalLog ("config.json 無法讀取，使用內建預設值：" + $_.Exception.Message) 'WARNING'
+        return
+    }
+    $beforeBatch = $txtBatch.Text
+    $beforeRetries = $txtRetries.Text
+    $beforeVersions = $txtVersions.Text
+    Set-ConfigTextBox $txtDllClient $cfg 'DllClient'
+    Set-ConfigTextBox $txtDllRuntime $cfg 'DllRuntime'
+    Set-ConfigTextBox $txtSite $cfg 'SiteUrl'
+    Set-ConfigTextBox $txtOutput $cfg 'OutputFolder'
+    Set-ConfigTextBox $txtBatch $cfg 'BatchSize'
+    Set-ConfigTextBox $txtRetries $cfg 'MaxRetries'
+    Set-ConfigTextBox $txtVersions $cfg 'VersionsLimit'
+    foreach ($pair in @(
+            @{ Box = $txtBatch; Label = '每批項目數'; Required = $true; Fallback = $beforeBatch },
+            @{ Box = $txtRetries; Label = '失敗重試次數'; Required = $true; Fallback = $beforeRetries },
+            @{ Box = $txtVersions; Label = '版本上限'; Required = $false; Fallback = $beforeVersions }
+        )) {
+        try { [void](Convert-ToPositiveInt $pair.Box.Text $pair.Label ([bool]$pair.Required)) }
+        catch {
+            $pair.Box.Text = [string]$pair.Fallback
+            Write-LocalLog ("config.json 的「{0}」無效，已改用預設值：{1}" -f $pair.Label, $_.Exception.Message) 'WARNING'
+        }
+    }
+    Write-LocalLog ("已載入設定：" + $script:GuiConfigPath) 'INFO'
+}
+function Get-GuiConfigData {
+    $batch = Convert-ToPositiveInt $txtBatch.Text '每批項目數' $true
+    $retries = Convert-ToPositiveInt $txtRetries.Text '失敗重試次數' $true
+    $verLimit = Convert-ToPositiveInt $txtVersions.Text '版本上限' $false
+    $site = $txtSite.Text.Trim()
+    if (-not [string]::IsNullOrWhiteSpace($site)) { [void](Get-NormalizedSiteUrl $site) }
+    if ([string]::IsNullOrWhiteSpace($txtDllClient.Text)) { throw '請先填寫 Microsoft.SharePoint.Client.dll 路徑。' }
+    if ([string]::IsNullOrWhiteSpace($txtDllRuntime.Text)) { throw '請先填寫 Microsoft.SharePoint.Client.Runtime.dll 路徑。' }
+    if ([string]::IsNullOrWhiteSpace($txtOutput.Text)) { throw '請先填寫輸出資料夾。' }
+    return [ordered]@{
+        DllClient = $txtDllClient.Text.Trim()
+        DllRuntime = $txtDllRuntime.Text.Trim()
+        SiteUrl = $site
+        OutputFolder = $txtOutput.Text.Trim()
+        BatchSize = $batch
+        MaxRetries = $retries
+        VersionsLimit = $verLimit
+    }
+}
+function Export-GuiConfigFile([string]$Path, $Data) {
+    $json = ($Data | ConvertTo-Json -Depth 4).Trim() + [Environment]::NewLine
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($Path, $json, $utf8)
+}
+function Save-GuiConfig {
+    $data = Get-GuiConfigData
+    Export-GuiConfigFile $script:GuiConfigPath $data
+    Write-LocalLog ("已儲存設定：" + $script:GuiConfigPath) 'SUCCESS'
+    $txtStatus.Text = '已儲存設定'
+    $script:LastStatus = '已儲存設定'
+    [System.Windows.MessageBox]::Show($window, ("已儲存至" + [Environment]::NewLine + $script:GuiConfigPath), '儲存設定', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+}
+Import-GuiConfigIntoUi
 $script:CsomLoaderSource = @'
 # 載入 SharePoint CSOM。DLL 若來自網際網路或 ZIP，會帶 Zone.Identifier。
 # Windows PowerShell 5.1 / .NET Framework 會因此擲回 HRESULT 0x80131515，
@@ -624,6 +713,69 @@ function Get-SiteIdentifier($path) {
     $id = if ($parts.Count -ge 2) { $parts[-2] + '_' + $parts[-1] } else { $parts[0] }
     return $id -replace '[^a-zA-Z0-9]', '_'
 }
+function Convert-VersionFieldValue($version, [string]$fieldName) {
+    try {
+        $values = $version.FieldValues
+        if ($null -ne $values -and $values.ContainsKey($fieldName)) {
+            return Convert-SPFieldValue $version[$fieldName]
+        }
+    } catch { }
+    try { return Convert-SPFieldValue $version[$fieldName] } catch { return $null }
+}
+function Get-HistoricalVersions($item) {
+    try {
+        if ($null -eq $item.Versions -or -not $item.Versions.AreItemsAvailable) { return @() }
+        $history = New-Object System.Collections.Generic.List[object]
+        foreach ($ver in @($item.Versions)) {
+            $isCurrent = $false
+            try { $isCurrent = [bool]$ver.IsCurrentVersion } catch { $isCurrent = $false }
+            if ($isCurrent) { continue }
+            [void]$history.Add($ver)
+        }
+        $ordered = @($history | Sort-Object -Property @{ Expression = { try { [int]$_.VersionId } catch { 0 } }; Descending = $true })
+        $limit = 0
+        if ($null -ne $VersionsLimit -and [int]::TryParse([string]$VersionsLimit, [ref]$limit) -and $limit -gt 0) {
+            $ordered = @($ordered | Select-Object -First $limit)
+        }
+        return @($ordered)
+    } catch {
+        $itemId = ''
+        try { $itemId = [string]$item.Id } catch { $itemId = '?' }
+        Log-Message ("項目 {0} 的歷史版本無法展開，只匯出目前版本: {1}" -f $itemId, $_.Exception.Message) 'WARNING' 'Yellow'
+        return @()
+    }
+}
+function Initialize-FileItemVersions($ctx, $fileItems, [string]$libraryTitle) {
+    if ($null -eq $fileItems -or @($fileItems).Count -eq 0) { return $true }
+    $pending = @($fileItems)
+    $batchSizeForVersions = 25
+    Log-Message ("正在讀取 {0} 個檔案的歷史版本" -f $pending.Count) 'INFO' 'White'
+    for ($offset = 0; $offset -lt $pending.Count; $offset += $batchSizeForVersions) {
+        if ($syncHash.CancelRequested) { return $false }
+        $count = [Math]::Min($batchSizeForVersions, $pending.Count - $offset)
+        $syncHash.StatusMessage = ("{0}：正在讀取歷史版本 ({1}/{2})" -f $libraryTitle, ($offset + $count), $pending.Count)
+        $slice = New-Object System.Collections.Generic.List[object]
+        for ($i = 0; $i -lt $count; $i++) { [void]$slice.Add($pending[$offset + $i]) }
+        foreach ($fileItem in $slice) { $ctx.Load($fileItem.Versions) }
+        $batchOk = $true
+        try { Invoke-WithRetry { $ctx.ExecuteQuery() } }
+        catch {
+            $batchOk = $false
+            Log-Message ("歷史版本批次讀取失敗，改為逐個檔案重試: {0}" -f $_.Exception.Message) 'WARNING' 'Yellow'
+        }
+        if ($batchOk) { continue }
+        foreach ($fileItem in $slice) {
+            if ($syncHash.CancelRequested) { return $false }
+            try {
+                $ctx.Load($fileItem.Versions)
+                Invoke-WithRetry { $ctx.ExecuteQuery() }
+            } catch {
+                Log-Message ("項目 {0} 的歷史版本無法讀取，只匯出目前版本: {1}" -f $fileItem.Id, $_.Exception.Message) 'WARNING' 'Yellow'
+            }
+        }
+    }
+    return $true
+}
 function Export-DocumentLibrary($ctx, $library, $siteUrl) {
     if ($syncHash.CancelRequested) { return $false }
     Log-Message "正在處理文件庫: $($library.Title)" 'INFO' 'Magenta'
@@ -650,14 +802,15 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
         $query.ViewXml = "<View Scope='RecursiveAll'><RowLimit>$batchSize</RowLimit></View>"
         $query.ListItemCollectionPosition = $position
         $items = $library.GetItems($query)
-        if ($IncludeVersions) {
-            $ctx.Load($items)
-        } else {
-            $ctx.Load($items)
-        }
+        $ctx.Load($items)
         Invoke-WithRetry { $ctx.ExecuteQuery() }
         $position = $items.ListItemCollectionPosition
         Log-Message "已從 $($library.Title) 讀取 $($items.Count) 個項目" 'INFO' 'Green'
+        $stopAfterPage = $false
+        if ($IncludeVersions) {
+            $fileItems = @($items | Where-Object { $_.FileSystemObjectType -eq [Microsoft.SharePoint.Client.FileSystemObjectType]::File })
+            if (-not (Initialize-FileItemVersions $ctx $fileItems $library.Title)) { $stopAfterPage = $true }
+        }
         $csvContent = New-Object System.Text.StringBuilder
         foreach ($item in $items) {
             $totalCount++
@@ -671,16 +824,15 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
             }
             [void]$csvContent.AppendLine(($rowValues -join ','))
             if ($IncludeVersions -and $itemType -eq 'File') {
-                $vCount = 0
-                foreach ($ver in $item.File.Versions) {
-                    if ($null -ne $VersionsLimit -and $vCount -ge $VersionsLimit) { break }
-                    $vCount++
-                    $vRow = @($now, $item.Id, $ver.VersionLabel)
+                foreach ($ver in @(Get-HistoricalVersions $item)) {
+                    $label = ''
+                    try { $label = [string]$ver.VersionLabel } catch { $label = '' }
+                    $vRow = @($now, $item.Id, $label)
                     foreach ($f in $fieldNames) {
-                        $vVal = ''
-                        try {
-                            $vVal = if ($ver.FieldValues.ContainsKey($f)) { Convert-SPFieldValue $ver[$f] } else { Convert-SPFieldValue $item[$f] }
-                        } catch { $vVal = Convert-SPFieldValue $item[$f] }
+                        $vVal = Convert-VersionFieldValue $ver $f
+                        if ($null -eq $vVal) {
+                            try { $vVal = Convert-SPFieldValue $item[$f] } catch { $vVal = '' }
+                        }
                         $vRow += Escape-CsvValue $vVal
                     }
                     [void]$csvContent.AppendLine(($vRow -join ','))
@@ -691,6 +843,10 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
             Add-Content -Path $csvPath -Value $csvContent.ToString().TrimEnd("`r`n") -Encoding UTF8
         }
         $syncHash.StatusMessage = "$($library.Title)：已處理 $totalCount 個項目"
+        if ($stopAfterPage) {
+            Log-Message "已取消，部分資料已寫入：$csvPath" 'WARNING' 'Yellow'
+            return $false
+        }
     } while ($null -ne $position)
     $stopwatch.Stop()
     $elapsed = [math]::Round($stopwatch.Elapsed.TotalMinutes, 2)
@@ -749,7 +905,7 @@ try {
                     if (-not $continued) { $cancelled = $true; break }
                 } catch {
                     $failedLibs++
-                    Log-Message "文件庫 [$($lib.Title)] 導出失敗: $($_.Exception.Message)" 'ERROR' 'Red'
+                    Log-Message "文件庫 [$($lib.Title)] 匯出失敗: $($_.Exception.Message)" 'ERROR' 'Red'
                 }
             }
         } catch {
@@ -972,6 +1128,18 @@ $btnUseLocalIsapi.Add_Click({ $txtDllClient.Text = $script:LocalClient; $txtDllR
 $btnUseOriginalIsapi.Add_Click({ $txtDllClient.Text = $script:OriginalClient; $txtDllRuntime.Text = $script:OriginalRuntime })
 $btnBrowseOutput.Add_Click({ $p = Select-Folder '選擇報表輸出資料夾' $txtOutput.Text; if ($p) { $txtOutput.Text = $p } })
 $btnClearLog.Add_Click({ $txtLog.Clear() })
+$btnSaveConfig.Add_Click({
+    try { Save-GuiConfig }
+    catch {
+        Write-LocalLog ('儲存設定失敗：' + $_.Exception.Message) 'ERROR'
+        [System.Windows.MessageBox]::Show($window, $_.Exception.Message, '無法儲存設定', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
+    }
+})
+$btnReloadConfig.Add_Click({
+    Import-GuiConfigIntoUi
+    $txtStatus.Text = '已重新載入設定'
+    $script:LastStatus = '已重新載入設定'
+})
 $authScript = $script:CsomLoaderSource + "`n" + @'
 $ErrorActionPreference = 'Stop'
 function Write-AuthLog([string]$Message, [string]$Level) {
@@ -1360,6 +1528,38 @@ if ($env:GUI_SELFTEST -eq '1') {
             if (Test-Path -LiteralPath $selfTestRoot) { Remove-Item -LiteralPath $selfTestRoot -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
+    if (Test-Path -LiteralPath $script:GuiConfigPath) {
+        $disk = [System.IO.File]::ReadAllText($script:GuiConfigPath) | ConvertFrom-Json
+        if ($txtDllClient.Text -ne [string]$disk.DllClient) { throw '啟動時未套用 config.json 的 DllClient。' }
+        if ($txtDllRuntime.Text -ne [string]$disk.DllRuntime) { throw '啟動時未套用 config.json 的 DllRuntime。' }
+        if ($txtSite.Text -ne [string]$disk.SiteUrl) { throw '啟動時未套用 config.json 的 SiteUrl。' }
+        if ($txtOutput.Text -ne [string]$disk.OutputFolder) { throw '啟動時未套用 config.json 的 OutputFolder。' }
+        if ($txtBatch.Text -ne [string]$disk.BatchSize) { throw '啟動時未套用 config.json 的 BatchSize。' }
+        if ($txtRetries.Text -ne [string]$disk.MaxRetries) { throw '啟動時未套用 config.json 的 MaxRetries。' }
+        $diskVersions = ''
+        if ($null -ne $disk.VersionsLimit) { $diskVersions = [string]$disk.VersionsLimit }
+        if ($txtVersions.Text -ne $diskVersions) { throw '啟動時未套用 config.json 的 VersionsLimit。' }
+    }
+    $roundTrip = Join-Path $env:TEMP 'gui-config-roundtrip.json'
+    $txtDllClient.Text = 'C:\cfg\Microsoft.SharePoint.Client.dll'
+    $txtDllRuntime.Text = 'C:\cfg\Microsoft.SharePoint.Client.Runtime.dll'
+    $txtSite.Text = 'https://intranet.example/sites/team/'
+    $txtOutput.Text = 'C:\cfg\out'
+    $txtBatch.Text = '250'
+    $txtRetries.Text = '2'
+    $txtVersions.Text = ''
+    $data = Get-GuiConfigData
+    if ($data.SiteUrl -ne 'https://intranet.example/sites/team/') { throw '儲存前應保留畫面上的網站 URL。' }
+    if ($null -ne $data.VersionsLimit) { throw '空白版本上限應存成 null。' }
+    Export-GuiConfigFile $roundTrip $data
+    $back = [System.IO.File]::ReadAllText($roundTrip) | ConvertFrom-Json
+    if ([string]$back.DllClient -ne $data.DllClient) { throw 'config.json 來回比對失敗：DllClient。' }
+    if ([int]$back.BatchSize -ne 250 -or [int]$back.MaxRetries -ne 2) { throw 'config.json 來回比對失敗：數字欄位。' }
+    if ($null -ne $back.VersionsLimit) { throw 'config.json 來回比對失敗：VersionsLimit。' }
+    Remove-Item -LiteralPath $roundTrip -Force -ErrorAction SilentlyContinue
+    $bad = $false
+    try { Convert-ToPositiveInt '0' '每批項目數' $true | Out-Null } catch { $bad = $true }
+    if (-not $bad) { throw '應拒絕 0 的每批項目數。' }
     Write-Output 'SELFTEST_OK'; $window.Close(); return
 }
 $timer.Start(); $null = $window.ShowDialog()

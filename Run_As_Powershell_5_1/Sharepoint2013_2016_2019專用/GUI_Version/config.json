@@ -1,0 +1,9 @@
+{
+  "DllClient": "C:\\Users\\235006\\Desktop\\Microsoft.SharePoint.Client.dll",
+  "DllRuntime": "C:\\Users\\235006\\Desktop\\Microsoft.SharePoint.Client.Runtime.dll",
+  "SiteUrl": "https://fwdconnect.hk.intranet/IT/",
+  "OutputFolder": "C:\\Users\\235006\\Desktop\\",
+  "BatchSize": 1000,
+  "MaxRetries": 3,
+  "VersionsLimit": 5
+}
