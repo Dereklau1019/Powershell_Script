@@ -13,7 +13,8 @@
   - $IncludeVersions         -> ChkIncludeVersions
   - $VersionsLimit           -> TxtVersionsLimit（空白代表不限制）
   - $targetLibraryNames      -> 文件庫複選下拉（驗證通過後載入，預設全選）
-  - 匯出欄位、版本展開、重試與 CSV 格式維持原邏輯
+  - 匯出欄位            -> config.json 的 ExportFields；未指定時只輸出路徑、類型、大小、修改時間
+  - 兩百萬筆            -> 依 ID 索引分頁、ViewFields 限縮、StreamWriter 串流寫入、checkpoint 續傳
   - 分頁查詢在背景 Runspace 執行，UI 只更新日誌與進度
 .NOTES
   建議執行：
@@ -266,7 +267,7 @@ $xaml = @"
             </Grid.ColumnDefinitions>
             <StackPanel Grid.Column="0">
               <TextBlock Text="每批項目數" FontWeight="SemiBold" Margin="0,0,0,4"/>
-              <TextBox x:Name="TxtBatchSize" Text="1000"/>
+              <TextBox x:Name="TxtBatchSize" Text="2000" ToolTip="大型文件庫請用 2000 到 4000。程式會自動限制在這個範圍，以避開 5000 筆清單檢視閾值。"/>
             </StackPanel>
             <StackPanel Grid.Column="2">
               <TextBlock Text="失敗重試次數" FontWeight="SemiBold" Margin="0,0,0,4"/>
@@ -277,7 +278,7 @@ $xaml = @"
               <TextBox x:Name="TxtVersionsLimit" Text="5"/>
             </StackPanel>
           </Grid>
-          <CheckBox x:Name="ChkIncludeVersions" Content="匯出歷史版本（會明顯增加執行時間）" IsChecked="True" Margin="0,4,0,0"/>
+          <CheckBox x:Name="ChkIncludeVersions" Content="匯出歷史版本（百萬筆不建議開啟）" IsChecked="False" Margin="0,4,0,0" ToolTip="開啟後每一頁會多一次版本查詢。兩百萬筆時回應會變得非常大。"/>
         </StackPanel>
       </Border>
     </ScrollViewer>
@@ -344,6 +345,8 @@ $btnClearLog = Get-Ctrl 'BtnClearLog'
 $btnSaveConfig = Get-Ctrl 'BtnSaveConfig'
 $btnReloadConfig = Get-Ctrl 'BtnReloadConfig'
 $script:GuiConfigPath = Join-Path $script:GuiScriptRoot 'config.json'
+$script:GuiExportFields = @('FileLeafRef', 'FileRef', 'FSObjType', 'File_x0020_Size', 'Modified')
+$script:SavedExportFields = @($script:GuiExportFields)
 $prgMain = Get-Ctrl 'PrgMain'
 $txtStatus = Get-Ctrl 'TxtStatus'
 $txtLog = Get-Ctrl 'TxtLog'
@@ -457,6 +460,8 @@ function Import-GuiConfigIntoUi {
             Write-LocalLog ("config.json 的「{0}」無效，已改用預設值：{1}" -f $pair.Label, $_.Exception.Message) 'WARNING'
         }
     }
+    $fieldProp = $cfg.PSObject.Properties['ExportFields']
+    if ($null -ne $fieldProp -and $null -ne $fieldProp.Value) { $script:GuiExportFields = @($fieldProp.Value) }
     Write-LocalLog ("已載入設定：" + $script:GuiConfigPath) 'INFO'
 }
 function Get-GuiConfigData {
@@ -476,6 +481,7 @@ function Get-GuiConfigData {
         BatchSize = $batch
         MaxRetries = $retries
         VersionsLimit = $verLimit
+        ExportFields = @($script:GuiExportFields)
     }
 }
 function Export-GuiConfigFile([string]$Path, $Data) {
@@ -680,9 +686,10 @@ function Add-CsomAssembly([string]$path) {
 }
 function Escape-CsvValue($value) {
     if ($null -eq $value) { return '' }
-    $escaped = $value.ToString().Replace('"', '""')
-    if ($escaped -match '[,"\r\n]') { return '"' + $escaped + '"' }
-    return $escaped
+    $text = [string]$value
+    if ($text.Length -eq 0) { return '' }
+    if ($text.IndexOfAny($script:CsvSpecialChars) -lt 0) { return $text }
+    return '"' + $text.Replace('"', '""') + '"'
 }
 function Convert-SPFieldValue($val) {
     if ($null -eq $val) { return '' }
@@ -743,185 +750,269 @@ function Format-FileSizeDisplay($bytes) {
     if ($size -lt 1TB) { return ('{0:N2} GB' -f ($size / 1GB)) }
     return ('{0:N2} TB' -f ($size / 1TB))
 }
-function Get-ObjectFileLength($source, [bool]$isVersion) {
-    $parsed = $null
-    try { $parsed = ConvertTo-FileLength $source['File_x0020_Size'] } catch { $parsed = $null }
-    if ($null -ne $parsed) { return $parsed }
-    if ($isVersion) {
-        try { return (ConvertTo-FileLength $source.FileVersion.Length) } catch { return $null }
-    }
-    try {
-        if ($source.File.ServerObjectIsNull -eq $true) { return $null }
-        return (ConvertTo-FileLength $source.File.Length)
-    } catch { return $null }
+function Get-StoredFileLength($source) {
+    try { return (ConvertTo-FileLength $source['File_x0020_Size']) } catch { return $null }
 }
-function Convert-ExportFieldText($source, [string]$fieldName, $fileLength) {
-    $text = ''
-    try { $text = Convert-SPFieldValue $source[$fieldName] } catch { $text = '' }
-    if ($fieldName -eq 'FileSizeDisplay' -and [string]::IsNullOrWhiteSpace([string]$text)) {
-        return (Format-FileSizeDisplay $fileLength)
+function Get-ExportColumnSet($configured) {
+    $names = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($required in @('FileLeafRef', 'FileRef', 'FSObjType', 'File_x0020_Size', 'Modified')) {
+        [void]$names.Add($required)
+        $seen[$required] = $true
     }
-    if ($fieldName -eq 'File_x0020_Size' -and [string]::IsNullOrWhiteSpace([string]$text) -and $null -ne $fileLength) {
-        return [string]$fileLength
+    foreach ($raw in @($configured)) {
+        if ($null -eq $raw) { continue }
+        $name = ([string]$raw).Trim()
+        if ($name.Length -eq 0 -or $name -eq 'ID' -or $name -eq 'FileSizeDisplay') { continue }
+        if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
+        if ($seen.ContainsKey($name)) { continue }
+        [void]$names.Add($name)
+        $seen[$name] = $true
     }
-    if ($null -eq $text) { return '' }
-    return [string]$text
+    return $names.ToArray()
 }
-function Write-CsvBatch([string]$Path, $Content) {
-    if ($null -eq $Content -or $Content.Length -eq 0) { return }
-    $text = $Content.ToString().TrimEnd("`r", "`n") + [Environment]::NewLine
+function New-IndexedPageQuery([int]$afterId, [int]$rowLimit, $viewFields) {
+    $sb = New-Object System.Text.StringBuilder 512
+    [void]$sb.Append("<View Scope='RecursiveAll'><Query><Where><Gt><FieldRef Name='ID'/><Value Type='Counter'>")
+    [void]$sb.Append($afterId)
+    [void]$sb.Append("</Value></Gt></Where><OrderBy Override='TRUE'><FieldRef Name='ID' Ascending='TRUE'/></OrderBy></Query><ViewFields><FieldRef Name='ID'/>")
+    foreach ($field in $viewFields) {
+        if ($field -eq 'ID') { continue }
+        [void]$sb.Append("<FieldRef Name='")
+        [void]$sb.Append($field)
+        [void]$sb.Append("'/>")
+    }
+    [void]$sb.Append("</ViewFields><RowLimit Paged='TRUE'>")
+    [void]$sb.Append($rowLimit)
+    [void]$sb.Append('</RowLimit></View>')
+    $query = New-Object Microsoft.SharePoint.Client.CamlQuery
+    $query.ViewXml = $sb.ToString()
+    return $query
+}
+function Initialize-CsomTransport {
+    [System.Net.ServicePointManager]::DefaultConnectionLimit = 64
+    [System.Net.ServicePointManager]::Expect100Continue = $false
+    [System.Net.ServicePointManager]::UseNagleAlgorithm = $false
+    try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 } catch { }
+}
+function Register-CsomWebRequest($context) {
+    $context.RequestTimeout = 300000
+    $context.add_ExecutingWebRequest({
+        param($sender, $eventArgs)
+        try {
+            $request = $eventArgs.WebRequestExecutor.WebRequest
+            $request.KeepAlive = $true
+            $request.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+        } catch { }
+    })
+}
+function Read-ExportCheckpoint([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try { return ([System.IO.File]::ReadAllText($Path) | ConvertFrom-Json) } catch { return $null }
+}
+function Save-ExportCheckpoint([string]$Path, [string]$SiteUrl, [string]$Library, [int]$LastId, [int]$ItemsWritten, [string]$CsvPath) {
+    $payload = [ordered]@{
+        SiteUrl = $SiteUrl
+        Library = $Library
+        LastId = $LastId
+        ItemsWritten = $ItemsWritten
+        CsvPath = $CsvPath
+        UpdatedUtc = [DateTime]::UtcNow.ToString('o')
+    }
     $utf8 = New-Object System.Text.UTF8Encoding $false
-    [System.IO.File]::AppendAllText($Path, $text, $utf8)
+    [System.IO.File]::WriteAllText($Path, (($payload | ConvertTo-Json -Depth 3) + [Environment]::NewLine), $utf8)
+}
+function Open-CsvWriter([string]$Path, [bool]$Append) {
+    $folder = [System.IO.Path]::GetDirectoryName($Path)
+    if (-not [string]::IsNullOrEmpty($folder) -and -not [System.IO.Directory]::Exists($folder)) {
+        [void][System.IO.Directory]::CreateDirectory($folder)
+    }
+    $writeBom = -not ($Append -and [System.IO.File]::Exists($Path))
+    $encoding = New-Object System.Text.UTF8Encoding $writeBom
+    return New-Object System.IO.StreamWriter($Path, $Append, $encoding, 65536)
+}
+function Append-CsvItemRow($builder, $fields, [string]$stamp, $id, [string]$label, $source, $fileLength) {
+    [void]$builder.Append((Escape-CsvValue $stamp))
+    [void]$builder.Append(',')
+    [void]$builder.Append([string]$id)
+    [void]$builder.Append(',')
+    [void]$builder.Append((Escape-CsvValue $label))
+    foreach ($field in $fields) {
+        [void]$builder.Append(',')
+        $text = ''
+        try { $text = Convert-SPFieldValue $source[$field] } catch { $text = '' }
+        if ($field -eq 'File_x0020_Size' -and [string]::IsNullOrWhiteSpace([string]$text) -and $null -ne $fileLength) {
+            $text = [string]$fileLength
+        }
+        [void]$builder.Append((Escape-CsvValue $text))
+        if ($field -eq 'File_x0020_Size') {
+            [void]$builder.Append(',')
+            [void]$builder.Append((Escape-CsvValue (Format-FileSizeDisplay $fileLength)))
+        }
+    }
+    [void]$builder.AppendLine()
 }
 function Convert-VersionFieldValue($version, [string]$fieldName) {
     try {
         $values = $version.FieldValues
-        if ($null -ne $values -and $values.ContainsKey($fieldName)) {
-            return Convert-SPFieldValue $version[$fieldName]
-        }
+        if ($null -ne $values -and $values.ContainsKey($fieldName)) { return (Convert-SPFieldValue $version[$fieldName]) }
     } catch { }
-    try { return Convert-SPFieldValue $version[$fieldName] } catch { return $null }
+    try { return (Convert-SPFieldValue $version[$fieldName]) } catch { return $null }
 }
 function Get-HistoricalVersions($item) {
     try {
         if ($null -eq $item.Versions -or -not $item.Versions.AreItemsAvailable) { return @() }
         $history = New-Object System.Collections.Generic.List[object]
-        foreach ($ver in @($item.Versions)) {
+        foreach ($ver in $item.Versions) {
             $isCurrent = $false
             try { $isCurrent = [bool]$ver.IsCurrentVersion } catch { $isCurrent = $false }
             if ($isCurrent) { continue }
             [void]$history.Add($ver)
         }
-        $ordered = @($history | Sort-Object -Property @{ Expression = { try { [int]$_.VersionId } catch { 0 } }; Descending = $true })
+        if ($history.Count -le 1) { return $history.ToArray() }
+        $ordered = @($history.ToArray() | Sort-Object -Property @{ Expression = { try { [int]$_.VersionId } catch { 0 } }; Descending = $true })
         $limit = 0
-        if ($null -ne $VersionsLimit -and [int]::TryParse([string]$VersionsLimit, [ref]$limit) -and $limit -gt 0) {
-            $ordered = @($ordered | Select-Object -First $limit)
+        if ($null -ne $VersionsLimit -and [int]::TryParse([string]$VersionsLimit, [ref]$limit) -and $limit -gt 0 -and $ordered.Count -gt $limit) {
+            $trimmed = New-Object System.Collections.Generic.List[object]
+            for ($i = 0; $i -lt $limit; $i++) { [void]$trimmed.Add($ordered[$i]) }
+            return $trimmed.ToArray()
         }
-        return @($ordered)
+        return $ordered
     } catch {
-        $itemId = ''
-        try { $itemId = [string]$item.Id } catch { $itemId = '?' }
-        Log-Message ("項目 {0} 的歷史版本無法展開，只匯出目前版本: {1}" -f $itemId, $_.Exception.Message) 'WARNING' 'Yellow'
         return @()
     }
 }
-function Initialize-FileItemDetails($ctx, $fileItems, [string]$libraryTitle, [bool]$loadVersions) {
-    if ($null -eq $fileItems -or @($fileItems).Count -eq 0) { return $true }
-    $pending = @($fileItems)
-    $sliceSize = 100
-    $detailName = '檔案大小'
-    if ($loadVersions) { $sliceSize = 25; $detailName = '檔案大小與歷史版本' }
-    for ($offset = 0; $offset -lt $pending.Count; $offset += $sliceSize) {
-        if ($syncHash.CancelRequested) { return $false }
-        $count = [Math]::Min($sliceSize, $pending.Count - $offset)
-        $syncHash.StatusMessage = ("{0}：正在讀取{1} ({2}/{3})" -f $libraryTitle, $detailName, ($offset + $count), $pending.Count)
-        $slice = New-Object System.Collections.Generic.List[object]
-        for ($i = 0; $i -lt $count; $i++) { [void]$slice.Add($pending[$offset + $i]) }
-        foreach ($fileItem in $slice) {
-            $ctx.Load($fileItem.File)
-            if ($loadVersions) { $ctx.Load($fileItem.Versions) }
-        }
-        $batchOk = $true
-        try { Invoke-WithRetry { $ctx.ExecuteQuery() } }
-        catch {
-            $batchOk = $false
-            Log-Message ("{0}批次讀取失敗，改為逐個檔案重試: {1}" -f $detailName, $_.Exception.Message) 'WARNING' 'Yellow'
-        }
-        if ($batchOk) { continue }
-        foreach ($fileItem in $slice) {
-            if ($syncHash.CancelRequested) { return $false }
-            try {
-                $ctx.Load($fileItem.File)
-                if ($loadVersions) { $ctx.Load($fileItem.Versions) }
-                Invoke-WithRetry { $ctx.ExecuteQuery() }
-            } catch {
-                Log-Message ("項目 {0} 的{1}無法讀取: {2}" -f $fileItem.Id, $detailName, $_.Exception.Message) 'WARNING' 'Yellow'
-            }
-        }
-    }
-    return $true
-}
 function Export-DocumentLibrary($ctx, $library, $siteUrl) {
     if ($syncHash.CancelRequested) { return $false }
-    Log-Message "正在處理文件庫: $($library.Title)" 'INFO' 'Magenta'
+    $requestedBatch = [int]$batchSize
+    $pageSize = $requestedBatch
+    if ($pageSize -lt 2000) { $pageSize = 2000 }
+    elseif ($pageSize -gt 4000) { $pageSize = 4000 }
+    if ($pageSize -ne $requestedBatch) {
+        Log-Message ("每批項目數 {0} 已調整為 {1}。兩百萬筆請維持 2000 到 4000，且必須小於 5000 筆清單檢視閾值。" -f $requestedBatch, $pageSize) 'WARNING' 'Yellow'
+    }
+    $columns = @(Get-ExportColumnSet $exportFields)
+    $libraryTotal = 0
+    try { $libraryTotal = [int]$library.ItemCount } catch { $libraryTotal = 0 }
+    Log-Message ("正在處理文件庫: {0}（約 {1} 個項目，每批 {2}）" -f $library.Title, $libraryTotal, $pageSize) 'INFO' 'Magenta'
+    if ($IncludeVersions) {
+        Log-Message '已啟用歷史版本。每一頁只會多一次批次查詢，但兩百萬筆的回應會大幅變大。若不需要版本，請取消勾選。' 'WARNING' 'Yellow'
+    }
     $syncHash.StatusMessage = "正在處理文件庫：$($library.Title)"
-    $ctx.Load($library.Fields)
-    Invoke-WithRetry { $ctx.ExecuteQuery() }
-    $fieldNames = @($library.Fields | Where-Object { -not $_.Hidden } | Select-Object -ExpandProperty InternalName)
     $folderPath = Join-Path $outputFolder (Get-SiteIdentifier $siteUrl)
     if (-not (Test-Path -LiteralPath $folderPath)) { New-Item -ItemType Directory -Path $folderPath | Out-Null }
     $safeTitle = $library.Title -replace '[\\\/:*?"<>|]', '_'
     $siteName = ($siteUrl.TrimEnd('/') -split '/')[-1]
-    $csvPath = Join-Path $folderPath "Report_${siteName}_${safeTitle}_$dateSuffix.csv"
-    $header = @('ExportTime', 'ItemID', 'VersionLabel') + $fieldNames
-    Set-Content -Path $csvPath -Value ($header -join ',') -Encoding UTF8
-    $position = $null
+    $checkpointPath = Join-Path $folderPath ("Checkpoint_{0}_{1}.json" -f $siteName, $safeTitle)
+    $freshCsv = Join-Path $folderPath ("Report_{0}_{1}_{2}.csv" -f $siteName, $safeTitle, $dateSuffix)
+    $csvPath = $freshCsv
+    $append = $false
+    $lastId = 0
     $totalCount = 0
+    $saved = Read-ExportCheckpoint $checkpointPath
+    if ($null -ne $saved -and [string]$saved.SiteUrl -eq $siteUrl -and [string]$saved.Library -eq [string]$library.Title -and -not [string]::IsNullOrWhiteSpace([string]$saved.CsvPath) -and (Test-Path -LiteralPath ([string]$saved.CsvPath))) {
+        $csvPath = [string]$saved.CsvPath
+        $lastId = [int]$saved.LastId
+        $totalCount = [int]$saved.ItemsWritten
+        $append = $true
+        Log-Message ("續傳：從項目 ID {0} 之後繼續，已完成 {1} 筆。檔案：{2}" -f $lastId, $totalCount, $csvPath) 'WARNING' 'Yellow'
+    }
+    $writer = $null
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-    do {
-        if ($syncHash.CancelRequested) {
-            Log-Message "已取消，部分資料已寫入：$csvPath" 'WARNING' 'Yellow'
-            return $false
-        }
-        $query = New-Object Microsoft.SharePoint.Client.CamlQuery
-        $query.ViewXml = "<View Scope='RecursiveAll'><RowLimit>$batchSize</RowLimit></View>"
-        $query.ListItemCollectionPosition = $position
-        $items = $library.GetItems($query)
-        $ctx.Load($items)
-        Invoke-WithRetry { $ctx.ExecuteQuery() }
-        $position = $items.ListItemCollectionPosition
-        $stopAfterPage = $false
-        $fileItems = @($items | Where-Object { $_.FileSystemObjectType -eq [Microsoft.SharePoint.Client.FileSystemObjectType]::File })
-        if (-not (Initialize-FileItemDetails $ctx $fileItems $library.Title ([bool]$IncludeVersions))) { $stopAfterPage = $true }
-        $csvContent = New-Object System.Text.StringBuilder
-        $versionRowCount = 0
-        foreach ($item in $items) {
-            $totalCount++
-            $itemType = $item.FileSystemObjectType.ToString()
-            $now = Get-Date -Format 'yyyy/MM/dd HH:mm:ss'
-            $fileLength = $null
-            if ($itemType -eq 'File') { $fileLength = Get-ObjectFileLength $item $false }
-            $rowValues = @($now, $item.Id, 'Current')
-            foreach ($f in $fieldNames) {
-                $rowValues += Escape-CsvValue (Convert-ExportFieldText $item $f $fileLength)
+    $sessionCount = 0
+    $gcBucket = [int]($totalCount / 50000)
+    $csvBuilder = New-Object System.Text.StringBuilder 1048576
+    try {
+        $writer = Open-CsvWriter $csvPath $append
+        if (-not $append) {
+            $header = New-Object System.Text.StringBuilder
+            [void]$header.Append('ExportTime,ItemID,VersionLabel')
+            foreach ($field in $columns) {
+                [void]$header.Append(',')
+                [void]$header.Append($field)
+                if ($field -eq 'File_x0020_Size') { [void]$header.Append(',FileSizeDisplay') }
             }
-            [void]$csvContent.AppendLine(($rowValues -join ','))
-            if ($IncludeVersions -and $itemType -eq 'File') {
-                foreach ($ver in @(Get-HistoricalVersions $item)) {
-                    $versionRowCount++
-                    $label = ''
-                    try { $label = [string]$ver.VersionLabel } catch { $label = '' }
-                    $versionLength = Get-ObjectFileLength $ver $true
-                    $vRow = @($now, $item.Id, $label)
-                    foreach ($f in $fieldNames) {
-                        if ($f -eq 'FileSizeDisplay' -or $f -eq 'File_x0020_Size') {
-                            $vVal = Convert-ExportFieldText $ver $f $versionLength
-                        } else {
-                            $vVal = Convert-VersionFieldValue $ver $f
-                            if ($null -eq $vVal) {
-                                try { $vVal = Convert-SPFieldValue $item[$f] } catch { $vVal = '' }
-                            }
-                        }
-                        $vRow += Escape-CsvValue $vVal
+            $writer.WriteLine($header.ToString())
+            $writer.Flush()
+        }
+        while (-not $syncHash.CancelRequested) {
+            $query = New-IndexedPageQuery $lastId $pageSize $columns
+            $items = $library.GetItems($query)
+            $ctx.Load($items)
+            Invoke-WithRetry { $ctx.ExecuteQuery() }
+            $count = 0
+            try { $count = [int]$items.Count } catch { $count = 0 }
+            if ($count -le 0) { break }
+            if ($IncludeVersions) {
+                foreach ($item in $items) {
+                    $fsType = 1
+                    try { $fsType = [int]$item['FSObjType'] } catch { $fsType = 1 }
+                    if ($fsType -eq 0) { $ctx.Load($item.Versions) }
+                }
+                Invoke-WithRetry { $ctx.ExecuteQuery() }
+            }
+            $pageMaxId = $lastId
+            $versionRows = 0
+            $stamp = Get-Date -Format 'yyyy/MM/dd HH:mm:ss'
+            foreach ($item in $items) {
+                $id = 0
+                try { $id = [int]$item.Id } catch { $id = 0 }
+                if ($id -gt $pageMaxId) { $pageMaxId = $id }
+                $fsType = 1
+                try { $fsType = [int]$item['FSObjType'] } catch { $fsType = 1 }
+                $fileLength = Get-StoredFileLength $item
+                Append-CsvItemRow $csvBuilder $columns $stamp $id 'Current' $item $fileLength
+                if ($IncludeVersions -and $fsType -eq 0) {
+                    foreach ($ver in (Get-HistoricalVersions $item)) {
+                        $versionRows++
+                        $label = ''
+                        try { $label = [string]$ver.VersionLabel } catch { $label = '' }
+                        $versionLength = Get-StoredFileLength $ver
+                        Append-CsvItemRow $csvBuilder $columns $stamp $id $label $ver $versionLength
                     }
-                    [void]$csvContent.AppendLine(($vRow -join ','))
                 }
             }
+            if ($pageMaxId -le $lastId) { throw ("分頁沒有前進，已停止以避免重複讀取。最後 ID：{0}" -f $lastId) }
+            $writer.Write($csvBuilder.ToString())
+            $writer.Flush()
+            $csvBuilder.Length = 0
+            $lastId = $pageMaxId
+            $totalCount += $count
+            $sessionCount += $count
+            Save-ExportCheckpoint $checkpointPath $siteUrl ([string]$library.Title) $lastId $totalCount $csvPath
+            $elapsed = $stopwatch.Elapsed.TotalSeconds
+            $rate = 0
+            if ($elapsed -gt 0) { $rate = [math]::Round($sessionCount / $elapsed, 1) }
+            Log-Message ("已寫入 CSV：本批 {0} 個項目，歷史版本 {1} 列，累計 {2} 個項目，速率 {3} 筆/秒。檔案：{4}" -f $count, $versionRows, $totalCount, $rate, $csvPath) 'INFO' 'Green'
+            if ($libraryTotal -gt 0) {
+                $syncHash.ProgressValue = [math]::Min(99, [math]::Round(($totalCount / $libraryTotal) * 100, 1))
+            }
+            $syncHash.StatusMessage = ("{0}：已寫入 {1} 個項目，{2} 筆/秒" -f $library.Title, $totalCount, $rate)
+            $items = $null
+            $query = $null
+            $nextBucket = [int]($totalCount / 50000)
+            if ($nextBucket -gt $gcBucket) {
+                $gcBucket = $nextBucket
+                [GC]::Collect()
+                [GC]::WaitForPendingFinalizers()
+            }
         }
-        if ($items.Count -gt 0) {
-            Write-CsvBatch $csvPath $csvContent
-            Log-Message ("已寫入 CSV：本批 {0} 個項目，歷史版本 {1} 列，累計 {2} 個項目。檔案：{3}" -f $items.Count, $versionRowCount, $totalCount, $csvPath) 'INFO' 'Green'
-        }
-        $syncHash.StatusMessage = "$($library.Title)：已寫入 $totalCount 個項目"
-        if ($stopAfterPage) {
-            Log-Message "已取消，部分資料已寫入：$csvPath" 'WARNING' 'Yellow'
+        if ($syncHash.CancelRequested) {
+            Log-Message ("已取消，已寫入的資料保留。下次執行會從 ID {0} 續傳。檔案：{1}" -f $lastId, $csvPath) 'WARNING' 'Yellow'
             return $false
         }
-    } while ($null -ne $position)
-    $stopwatch.Stop()
-    $elapsed = [math]::Round($stopwatch.Elapsed.TotalMinutes, 2)
-    Log-Message "完成匯出 $($library.Title): 共 $totalCount 筆, 耗時 $elapsed 分鐘, 檔案: $csvPath" 'SUCCESS' 'Cyan'
-    return $true
+        if (Test-Path -LiteralPath $checkpointPath) { Remove-Item -LiteralPath $checkpointPath -Force }
+        $stopwatch.Stop()
+        $elapsedMin = [math]::Round($stopwatch.Elapsed.TotalMinutes, 2)
+        Log-Message ("完成匯出 {0}: 本次掃描累計 {1} 筆, 耗時 {2} 分鐘, 檔案: {3}" -f $library.Title, $totalCount, $elapsedMin, $csvPath) 'SUCCESS' 'Cyan'
+        return $true
+    } finally {
+        if ($null -ne $writer) {
+            try { $writer.Flush() } catch { }
+            $writer.Dispose()
+        }
+        $csvBuilder = $null
+    }
 }
 try {
     $cfg = $syncHash.Config
@@ -938,6 +1029,9 @@ try {
     Assert-MatchingCsomVersion ([string]$cfg.DllRuntime) ([string]$cfg.DllClient) 'Write-UiLog'
     Add-CsomAssembly ([string]$cfg.DllRuntime)
     Add-CsomAssembly ([string]$cfg.DllClient)
+    Initialize-CsomTransport
+    $script:CsvSpecialChars = [char[]]@([char]',', [char]'"', [char]"`r", [char]"`n")
+    $exportFields = @(Get-ExportColumnSet @($cfg.ExportFields))
     if (-not (Test-Path -LiteralPath $outputFolder)) {
         New-Item -ItemType Directory -Path $outputFolder | Out-Null
         Write-UiLog "已建立輸出資料夾：$outputFolder" 'INFO'
@@ -957,13 +1051,20 @@ try {
             Log-Message "=== 正在開始掃描網站: $siteUrl ===" 'INFO' 'Cyan'
             $ctx = New-Object Microsoft.SharePoint.Client.ClientContext($siteUrl)
             $ctx.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials
+            Register-CsomWebRequest $ctx
             $lists = $ctx.Web.Lists
             $ctx.Load($lists)
             Invoke-WithRetry { $ctx.ExecuteQuery() }
-            $targetLibraries = @($lists | Where-Object {
-                $_.BaseTemplate -eq 101 -and -not $_.Hidden -and
-                ($null -eq $targetLibraryNames -or $targetLibraryNames -contains $_.Title)
-            })
+            $targetLibraries = New-Object System.Collections.Generic.List[object]
+            foreach ($candidate in $lists) {
+                $template = 0
+                $hidden = $false
+                try { $template = [int]$candidate.BaseTemplate } catch { $template = 0 }
+                try { $hidden = [bool]$candidate.Hidden } catch { $hidden = $false }
+                if ($template -ne 101 -or $hidden) { continue }
+                if ($null -ne $targetLibraryNames -and @($targetLibraryNames) -notcontains [string]$candidate.Title) { continue }
+                [void]$targetLibraries.Add($candidate)
+            }
             Log-Message "網站 $siteUrl 符合條件的文件庫：$($targetLibraries.Count) 個" 'INFO' 'White'
             $libIndex = 0
             foreach ($lib in $targetLibraries) {
@@ -1531,6 +1632,7 @@ $btnStart.Add_Click({
                 BatchSize = $batch; MaxRetries = $retries
                 IncludeVersions = [bool]$chkVersions.IsChecked
                 VersionsLimit = $verLimit; TargetLibraryNames = $targetLibs
+                ExportFields = @($script:GuiExportFields)
             }
             $formRoot.IsEnabled = $false; $btnStart.IsEnabled = $false; $btnCancel.IsEnabled = $true
             $script:WatchWorker = $true; $prgMain.Value = 0

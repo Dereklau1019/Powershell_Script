@@ -3,7 +3,14 @@
   "DllRuntime": "C:\\Users\\235006\\Desktop\\Microsoft.SharePoint.Client.Runtime.dll",
   "SiteUrl": "https://fwdconnect.hk.intranet/IT/",
   "OutputFolder": "C:\\Users\\235006\\Desktop\\",
-  "BatchSize": 1000,
+  "BatchSize": 2000,
   "MaxRetries": 3,
-  "VersionsLimit": 5
+  "VersionsLimit": 5,
+  "ExportFields": [
+    "FileLeafRef",
+    "FileRef",
+    "FSObjType",
+    "File_x0020_Size",
+    "Modified"
+  ]
 }
