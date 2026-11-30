@@ -713,6 +713,66 @@ function Get-SiteIdentifier($path) {
     $id = if ($parts.Count -ge 2) { $parts[-2] + '_' + $parts[-1] } else { $parts[0] }
     return $id -replace '[^a-zA-Z0-9]', '_'
 }
+function ConvertTo-FileLength($value) {
+    if ($null -eq $value) { return $null }
+    $text = ([string]$value).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    $styles = [System.Globalization.NumberStyles]::Integer
+    $culture = [System.Globalization.CultureInfo]::InvariantCulture
+    $whole = 0L
+    if ([long]::TryParse($text, $styles, $culture, [ref]$whole)) {
+        if ($whole -ge 0) { return $whole }
+        return $null
+    }
+    $number = 0.0
+    $floatStyles = [System.Globalization.NumberStyles]::Float
+    if ([double]::TryParse($text, $floatStyles, $culture, [ref]$number)) {
+        if ($number -ge 0 -and $number -le [long]::MaxValue) { return [long][math]::Round($number) }
+    }
+    return $null
+}
+function Format-FileSizeDisplay($bytes) {
+    $size = ConvertTo-FileLength $bytes
+    if ($null -eq $size) { return '' }
+    if ($size -lt 1024) {
+        if ($size -le 0) { return '0 KB' }
+        return '1 KB'
+    }
+    if ($size -lt 1MB) { return ('{0:N0} KB' -f ($size / 1KB)) }
+    if ($size -lt 1GB) { return ('{0:N1} MB' -f ($size / 1MB)) }
+    if ($size -lt 1TB) { return ('{0:N2} GB' -f ($size / 1GB)) }
+    return ('{0:N2} TB' -f ($size / 1TB))
+}
+function Get-ObjectFileLength($source, [bool]$isVersion) {
+    $parsed = $null
+    try { $parsed = ConvertTo-FileLength $source['File_x0020_Size'] } catch { $parsed = $null }
+    if ($null -ne $parsed) { return $parsed }
+    if ($isVersion) {
+        try { return (ConvertTo-FileLength $source.FileVersion.Length) } catch { return $null }
+    }
+    try {
+        if ($source.File.ServerObjectIsNull -eq $true) { return $null }
+        return (ConvertTo-FileLength $source.File.Length)
+    } catch { return $null }
+}
+function Convert-ExportFieldText($source, [string]$fieldName, $fileLength) {
+    $text = ''
+    try { $text = Convert-SPFieldValue $source[$fieldName] } catch { $text = '' }
+    if ($fieldName -eq 'FileSizeDisplay' -and [string]::IsNullOrWhiteSpace([string]$text)) {
+        return (Format-FileSizeDisplay $fileLength)
+    }
+    if ($fieldName -eq 'File_x0020_Size' -and [string]::IsNullOrWhiteSpace([string]$text) -and $null -ne $fileLength) {
+        return [string]$fileLength
+    }
+    if ($null -eq $text) { return '' }
+    return [string]$text
+}
+function Write-CsvBatch([string]$Path, $Content) {
+    if ($null -eq $Content -or $Content.Length -eq 0) { return }
+    $text = $Content.ToString().TrimEnd("`r", "`n") + [Environment]::NewLine
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::AppendAllText($Path, $text, $utf8)
+}
 function Convert-VersionFieldValue($version, [string]$fieldName) {
     try {
         $values = $version.FieldValues
@@ -745,32 +805,37 @@ function Get-HistoricalVersions($item) {
         return @()
     }
 }
-function Initialize-FileItemVersions($ctx, $fileItems, [string]$libraryTitle) {
+function Initialize-FileItemDetails($ctx, $fileItems, [string]$libraryTitle, [bool]$loadVersions) {
     if ($null -eq $fileItems -or @($fileItems).Count -eq 0) { return $true }
     $pending = @($fileItems)
-    $batchSizeForVersions = 25
-    Log-Message ("正在讀取 {0} 個檔案的歷史版本" -f $pending.Count) 'INFO' 'White'
-    for ($offset = 0; $offset -lt $pending.Count; $offset += $batchSizeForVersions) {
+    $sliceSize = 100
+    $detailName = '檔案大小'
+    if ($loadVersions) { $sliceSize = 25; $detailName = '檔案大小與歷史版本' }
+    for ($offset = 0; $offset -lt $pending.Count; $offset += $sliceSize) {
         if ($syncHash.CancelRequested) { return $false }
-        $count = [Math]::Min($batchSizeForVersions, $pending.Count - $offset)
-        $syncHash.StatusMessage = ("{0}：正在讀取歷史版本 ({1}/{2})" -f $libraryTitle, ($offset + $count), $pending.Count)
+        $count = [Math]::Min($sliceSize, $pending.Count - $offset)
+        $syncHash.StatusMessage = ("{0}：正在讀取{1} ({2}/{3})" -f $libraryTitle, $detailName, ($offset + $count), $pending.Count)
         $slice = New-Object System.Collections.Generic.List[object]
         for ($i = 0; $i -lt $count; $i++) { [void]$slice.Add($pending[$offset + $i]) }
-        foreach ($fileItem in $slice) { $ctx.Load($fileItem.Versions) }
+        foreach ($fileItem in $slice) {
+            $ctx.Load($fileItem.File)
+            if ($loadVersions) { $ctx.Load($fileItem.Versions) }
+        }
         $batchOk = $true
         try { Invoke-WithRetry { $ctx.ExecuteQuery() } }
         catch {
             $batchOk = $false
-            Log-Message ("歷史版本批次讀取失敗，改為逐個檔案重試: {0}" -f $_.Exception.Message) 'WARNING' 'Yellow'
+            Log-Message ("{0}批次讀取失敗，改為逐個檔案重試: {1}" -f $detailName, $_.Exception.Message) 'WARNING' 'Yellow'
         }
         if ($batchOk) { continue }
         foreach ($fileItem in $slice) {
             if ($syncHash.CancelRequested) { return $false }
             try {
-                $ctx.Load($fileItem.Versions)
+                $ctx.Load($fileItem.File)
+                if ($loadVersions) { $ctx.Load($fileItem.Versions) }
                 Invoke-WithRetry { $ctx.ExecuteQuery() }
             } catch {
-                Log-Message ("項目 {0} 的歷史版本無法讀取，只匯出目前版本: {1}" -f $fileItem.Id, $_.Exception.Message) 'WARNING' 'Yellow'
+                Log-Message ("項目 {0} 的{1}無法讀取: {2}" -f $fileItem.Id, $detailName, $_.Exception.Message) 'WARNING' 'Yellow'
             }
         }
     }
@@ -805,33 +870,37 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
         $ctx.Load($items)
         Invoke-WithRetry { $ctx.ExecuteQuery() }
         $position = $items.ListItemCollectionPosition
-        Log-Message "已從 $($library.Title) 讀取 $($items.Count) 個項目" 'INFO' 'Green'
         $stopAfterPage = $false
-        if ($IncludeVersions) {
-            $fileItems = @($items | Where-Object { $_.FileSystemObjectType -eq [Microsoft.SharePoint.Client.FileSystemObjectType]::File })
-            if (-not (Initialize-FileItemVersions $ctx $fileItems $library.Title)) { $stopAfterPage = $true }
-        }
+        $fileItems = @($items | Where-Object { $_.FileSystemObjectType -eq [Microsoft.SharePoint.Client.FileSystemObjectType]::File })
+        if (-not (Initialize-FileItemDetails $ctx $fileItems $library.Title ([bool]$IncludeVersions))) { $stopAfterPage = $true }
         $csvContent = New-Object System.Text.StringBuilder
+        $versionRowCount = 0
         foreach ($item in $items) {
             $totalCount++
             $itemType = $item.FileSystemObjectType.ToString()
             $now = Get-Date -Format 'yyyy/MM/dd HH:mm:ss'
+            $fileLength = $null
+            if ($itemType -eq 'File') { $fileLength = Get-ObjectFileLength $item $false }
             $rowValues = @($now, $item.Id, 'Current')
             foreach ($f in $fieldNames) {
-                $val = ''
-                try { $val = Convert-SPFieldValue $item[$f] } catch {}
-                $rowValues += Escape-CsvValue $val
+                $rowValues += Escape-CsvValue (Convert-ExportFieldText $item $f $fileLength)
             }
             [void]$csvContent.AppendLine(($rowValues -join ','))
             if ($IncludeVersions -and $itemType -eq 'File') {
                 foreach ($ver in @(Get-HistoricalVersions $item)) {
+                    $versionRowCount++
                     $label = ''
                     try { $label = [string]$ver.VersionLabel } catch { $label = '' }
+                    $versionLength = Get-ObjectFileLength $ver $true
                     $vRow = @($now, $item.Id, $label)
                     foreach ($f in $fieldNames) {
-                        $vVal = Convert-VersionFieldValue $ver $f
-                        if ($null -eq $vVal) {
-                            try { $vVal = Convert-SPFieldValue $item[$f] } catch { $vVal = '' }
+                        if ($f -eq 'FileSizeDisplay' -or $f -eq 'File_x0020_Size') {
+                            $vVal = Convert-ExportFieldText $ver $f $versionLength
+                        } else {
+                            $vVal = Convert-VersionFieldValue $ver $f
+                            if ($null -eq $vVal) {
+                                try { $vVal = Convert-SPFieldValue $item[$f] } catch { $vVal = '' }
+                            }
                         }
                         $vRow += Escape-CsvValue $vVal
                     }
@@ -839,10 +908,11 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
                 }
             }
         }
-        if ($csvContent.Length -gt 0) {
-            Add-Content -Path $csvPath -Value $csvContent.ToString().TrimEnd("`r`n") -Encoding UTF8
+        if ($items.Count -gt 0) {
+            Write-CsvBatch $csvPath $csvContent
+            Log-Message ("已寫入 CSV：本批 {0} 個項目，歷史版本 {1} 列，累計 {2} 個項目。檔案：{3}" -f $items.Count, $versionRowCount, $totalCount, $csvPath) 'INFO' 'Green'
         }
-        $syncHash.StatusMessage = "$($library.Title)：已處理 $totalCount 個項目"
+        $syncHash.StatusMessage = "$($library.Title)：已寫入 $totalCount 個項目"
         if ($stopAfterPage) {
             Log-Message "已取消，部分資料已寫入：$csvPath" 'WARNING' 'Yellow'
             return $false
