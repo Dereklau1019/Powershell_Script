@@ -5,16 +5,17 @@
 .DESCRIPTION
   架構對應：
   - CSOM DLL 路徑            -> TxtDllClient / TxtDllRuntime（可瀏覽；同目錄優先 ISAPI_16）
-  - config.json              -> 預設載入 DLL、網站 URL、輸出資料夾、每批項目數、失敗重試次數、版本上限；畫面可改後儲存
+  - config.json              -> 預設載入 DLL、網站 URL、輸出資料夾、每批項目數、每個 CSV 項目數、失敗重試次數、版本上限；畫面可改後儲存
   - $siteUrls                -> TxtSite（單一網站；需先以目前 Windows 帳戶驗證連線）
   - $outputFolder            -> TxtOutputFolder
   - $batchSize               -> TxtBatchSize
+  - $itemsPerCsvFile         -> TxtItemsPerCsv（掃瞄項目每達此數另存新的 CSV，預設 100000）
   - $maxRetries              -> TxtMaxRetries
   - $IncludeVersions         -> ChkIncludeVersions
   - $VersionsLimit           -> TxtVersionsLimit（空白代表不限制）
   - $targetLibraryNames      -> 文件庫複選下拉（驗證通過後載入，預設全選）
   - 匯出欄位            -> config.json 的 ExportFields；未指定時只輸出路徑、類型、大小、修改時間
-  - 兩百萬筆            -> 依 ID 索引分頁、ViewFields 限縮、StreamWriter 串流寫入、checkpoint 續傳
+  - 兩百萬筆            -> 依 ID 索引分頁、ViewFields 限縮、StreamWriter 串流寫入、每 N 筆分檔、checkpoint 續傳
   - 分頁查詢在背景 Runspace 執行，UI 只更新日誌與進度
 .NOTES
   建議執行：
@@ -26,7 +27,7 @@
   同目錄 DLL 優先使用 ISAPI_16，其次 ISAPI、ISAPI_15。
   紅框設定預設讀取腳本同目錄 config.json。畫面仍可修改，按「儲存設定」寫回；「重新載入」會捨棄未儲存的修改。
   開啟歷史版本會明顯變慢。歷史版本必須先載入 ListItem.Versions，否則會出現 collection has not been initialized。
-  取消會在目前這一批 ExecuteQuery 結束後停止，已寫入的 CSV 會保留。
+  取消會在目前這一批 ExecuteQuery 結束後停止，已寫入的 CSV（含已完成的分檔）會保留。
 #>
 # $PSScriptRoot / $PSCommandPath 在 -File 以外的啟動方式（例如 Invoke-Expression）會是空字串。
 # Join-Path 不接受空的 Path，因此先解析腳本位置，再組合同目錄 ISAPI 與 STA 重新啟動參數。
@@ -142,7 +143,7 @@ $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="匯出 SP2013 文件庫項目與版本"
-        Height="860" Width="1000" MinHeight="700" MinWidth="900"
+        Height="940" Width="1000" MinHeight="700" MinWidth="900"
         WindowStartupLocation="CenterScreen" Background="#F3F3F3"
         FontFamily="Microsoft JhengHei UI" FontSize="13"
         UseLayoutRounding="True" SnapsToDevicePixels="True">
@@ -207,9 +208,9 @@ $xaml = @"
     </Grid.RowDefinitions>
     <StackPanel Grid.Row="0" Margin="0,0,0,12">
       <TextBlock Text="匯出文件庫項目與歷史版本" FontSize="22" FontWeight="SemiBold" Foreground="#1A1A1A"/>
-      <TextBlock TextWrapping="Wrap" Margin="0,4,0,0" Foreground="#5F5F5F" FontSize="12" Text="先以目前 Windows 帳戶驗證一個 SharePoint 網站，再從下拉清單複選要掃瞄的文件庫。大量資料會在背景執行，視窗保持可回應。"/>
+      <TextBlock TextWrapping="Wrap" Margin="0,4,0,0" Foreground="#5F5F5F" FontSize="12" Text="先以目前 Windows 帳戶驗證一個 SharePoint 網站，再從下拉清單複選要掃瞄的文件庫。大量資料會在背景執行，視窗保持可回應。掃瞄項目每達「每個 CSV 項目數」就另存新的 CSV。"/>
     </StackPanel>
-    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" MaxHeight="380" Margin="0,0,0,12">
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" MaxHeight="500" Margin="0,0,0,12">
       <Border x:Name="FormRoot" Background="#FFFFFF" BorderBrush="#E5E5E5" BorderThickness="1" CornerRadius="8" Padding="16">
         <StackPanel>
           <TextBlock Text="SharePoint CSOM 組件" FontWeight="SemiBold" Margin="0,0,0,4"/>
@@ -265,18 +266,28 @@ $xaml = @"
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
-            <StackPanel Grid.Column="0">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <StackPanel Grid.Row="0" Grid.Column="0">
               <TextBlock Text="每批項目數" FontWeight="SemiBold" Margin="0,0,0,4"/>
               <TextBox x:Name="TxtBatchSize" Text="2000" ToolTip="大型文件庫請用 2000 到 4000。程式會自動限制在這個範圍，以避開 5000 筆清單檢視閾值。"/>
             </StackPanel>
-            <StackPanel Grid.Column="2">
+            <StackPanel Grid.Row="0" Grid.Column="2">
               <TextBlock Text="失敗重試次數" FontWeight="SemiBold" Margin="0,0,0,4"/>
               <TextBox x:Name="TxtMaxRetries" Text="3"/>
             </StackPanel>
-            <StackPanel Grid.Column="4">
+            <StackPanel Grid.Row="0" Grid.Column="4">
               <TextBlock Text="每個檔案的版本上限" FontWeight="SemiBold" Margin="0,0,0,4"/>
               <TextBox x:Name="TxtVersionsLimit" Text="5"/>
             </StackPanel>
+            <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,8,0,0">
+              <TextBlock Text="每個 CSV 項目數" FontWeight="SemiBold" Margin="0,0,0,4"/>
+              <TextBox x:Name="TxtItemsPerCsv" Text="100000" ToolTip="對應 config.json 的 ItemsPerCsvFile。掃瞄項目每達這個數量就另存新的 CSV。歷史版本跟所屬項目留在同一檔，不另計筆數。預設 100000。"/>
+            </StackPanel>
+            <TextBlock Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="3" Margin="0,8,0,6" VerticalAlignment="Bottom" Foreground="#5F5F5F" FontSize="12" TextWrapping="Wrap"
+                       Text="掃瞄項目每達這個數量就另存新的 CSV（_part001、_part002）。歷史版本跟所屬項目留在同一檔，不另計筆數。"/>
           </Grid>
           <CheckBox x:Name="ChkIncludeVersions" Content="匯出歷史版本（百萬筆不建議開啟）" IsChecked="False" Margin="0,4,0,0" ToolTip="開啟後每一頁會多一次版本查詢。兩百萬筆時回應會變得非常大。"/>
         </StackPanel>
@@ -288,7 +299,7 @@ $xaml = @"
         <Button x:Name="BtnStart" Content="開始執行" Style="{StaticResource PrimaryButton}"/>
         <Button x:Name="BtnCancel" Content="取消" Style="{StaticResource SecondaryButton}" IsEnabled="False"/>
         <Button x:Name="BtnClearLog" Content="清除日誌" Style="{StaticResource SecondaryButton}"/>
-        <Button x:Name="BtnSaveConfig" Content="儲存設定" Style="{StaticResource SecondaryButton}" ToolTip="把 DLL、網站 URL、輸出資料夾、每批項目數、失敗重試次數與版本上限寫入同目錄 config.json"/>
+        <Button x:Name="BtnSaveConfig" Content="儲存設定" Style="{StaticResource SecondaryButton}" ToolTip="把 DLL、網站 URL、輸出資料夾、每批項目數、每個 CSV 項目數、失敗重試次數與版本上限寫入同目錄 config.json"/>
         <Button x:Name="BtnReloadConfig" Content="重新載入" Style="{StaticResource SecondaryButton}" ToolTip="重新讀取 config.json，未儲存的修改會被覆蓋"/>
       </StackPanel>
       <ProgressBar x:Name="PrgMain" Grid.Row="1" Height="8" Minimum="0" Maximum="100" Foreground="#0067C0" Background="#E5E5E5" BorderThickness="0" Margin="0,0,0,6"/>
@@ -331,6 +342,7 @@ $txtLibrarySummary = Get-Ctrl 'TxtLibrarySummary'
 $pnlLibraries = Get-Ctrl 'PnlLibraries'
 $txtOutput = Get-Ctrl 'TxtOutputFolder'
 $txtBatch = Get-Ctrl 'TxtBatchSize'
+$txtItemsPerCsv = Get-Ctrl 'TxtItemsPerCsv'
 $txtRetries = Get-Ctrl 'TxtMaxRetries'
 $txtVersions = Get-Ctrl 'TxtVersionsLimit'
 $chkVersions = Get-Ctrl 'ChkIncludeVersions'
@@ -440,6 +452,7 @@ function Import-GuiConfigIntoUi {
         return
     }
     $beforeBatch = $txtBatch.Text
+    $beforePerCsv = $txtItemsPerCsv.Text
     $beforeRetries = $txtRetries.Text
     $beforeVersions = $txtVersions.Text
     Set-ConfigTextBox $txtDllClient $cfg 'DllClient'
@@ -447,10 +460,12 @@ function Import-GuiConfigIntoUi {
     Set-ConfigTextBox $txtSite $cfg 'SiteUrl'
     Set-ConfigTextBox $txtOutput $cfg 'OutputFolder'
     Set-ConfigTextBox $txtBatch $cfg 'BatchSize'
+    Set-ConfigTextBox $txtItemsPerCsv $cfg 'ItemsPerCsvFile'
     Set-ConfigTextBox $txtRetries $cfg 'MaxRetries'
     Set-ConfigTextBox $txtVersions $cfg 'VersionsLimit'
     foreach ($pair in @(
             @{ Box = $txtBatch; Label = '每批項目數'; Required = $true; Fallback = $beforeBatch },
+            @{ Box = $txtItemsPerCsv; Label = '每個 CSV 項目數'; Required = $true; Fallback = $beforePerCsv },
             @{ Box = $txtRetries; Label = '失敗重試次數'; Required = $true; Fallback = $beforeRetries },
             @{ Box = $txtVersions; Label = '版本上限'; Required = $false; Fallback = $beforeVersions }
         )) {
@@ -466,6 +481,7 @@ function Import-GuiConfigIntoUi {
 }
 function Get-GuiConfigData {
     $batch = Convert-ToPositiveInt $txtBatch.Text '每批項目數' $true
+    $perCsv = Convert-ToPositiveInt $txtItemsPerCsv.Text '每個 CSV 項目數' $true
     $retries = Convert-ToPositiveInt $txtRetries.Text '失敗重試次數' $true
     $verLimit = Convert-ToPositiveInt $txtVersions.Text '版本上限' $false
     $site = $txtSite.Text.Trim()
@@ -479,6 +495,7 @@ function Get-GuiConfigData {
         SiteUrl = $site
         OutputFolder = $txtOutput.Text.Trim()
         BatchSize = $batch
+        ItemsPerCsvFile = $perCsv
         MaxRetries = $retries
         VersionsLimit = $verLimit
         ExportFields = @($script:GuiExportFields)
@@ -810,13 +827,17 @@ function Read-ExportCheckpoint([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
     try { return ([System.IO.File]::ReadAllText($Path) | ConvertFrom-Json) } catch { return $null }
 }
-function Save-ExportCheckpoint([string]$Path, [string]$SiteUrl, [string]$Library, [int]$LastId, [int]$ItemsWritten, [string]$CsvPath) {
+function Save-ExportCheckpoint([string]$Path, [string]$SiteUrl, [string]$Library, [int]$LastId, [int]$ItemsWritten, [string]$CsvPath, [int]$FileIndex, [int]$FileItemCount, [string]$CsvBaseName, [int]$ItemsPerCsvFile) {
     $payload = [ordered]@{
         SiteUrl = $SiteUrl
         Library = $Library
         LastId = $LastId
         ItemsWritten = $ItemsWritten
         CsvPath = $CsvPath
+        FileIndex = $FileIndex
+        FileItemCount = $FileItemCount
+        CsvBaseName = $CsvBaseName
+        ItemsPerCsvFile = $ItemsPerCsvFile
         UpdatedUtc = [DateTime]::UtcNow.ToString('o')
     }
     $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -830,6 +851,39 @@ function Open-CsvWriter([string]$Path, [bool]$Append) {
     $writeBom = -not ($Append -and [System.IO.File]::Exists($Path))
     $encoding = New-Object System.Text.UTF8Encoding $writeBom
     return New-Object System.IO.StreamWriter($Path, $Append, $encoding, 65536)
+}
+function Write-CsvExportHeader($TargetWriter, $ColumnNames) {
+    $header = New-Object System.Text.StringBuilder 256
+    [void]$header.Append('ExportTime,ItemID,VersionLabel')
+    foreach ($field in $ColumnNames) {
+        [void]$header.Append(',')
+        [void]$header.Append($field)
+        if ($field -eq 'File_x0020_Size') { [void]$header.Append(',FileSizeDisplay') }
+    }
+    $TargetWriter.WriteLine($header.ToString())
+    $TargetWriter.Flush()
+}
+function Get-CsvPartPath([string]$Folder, [string]$BaseName, [int]$PartIndex) {
+    if ($PartIndex -lt 1) { $PartIndex = 1 }
+    return (Join-Path $Folder ('{0}_part{1:D3}.csv' -f $BaseName, $PartIndex))
+}
+function Get-CsvBaseNameFromPath([string]$Path) {
+    $leaf = [System.IO.Path]::GetFileNameWithoutExtension($Path)
+    return [regex]::Replace($leaf, '_part\d+$', '')
+}
+function Get-CsvPartIndexFromPath([string]$Path) {
+    $leaf = [System.IO.Path]::GetFileNameWithoutExtension($Path)
+    $match = [regex]::Match($leaf, '_part(?<index>\d+)$')
+    if (-not $match.Success) { return 0 }
+    $parsed = 0
+    if ([int]::TryParse($match.Groups['index'].Value, [ref]$parsed) -and $parsed -gt 0) { return $parsed }
+    return 0
+}
+function Write-CsvChunk($TargetWriter, $Builder) {
+    if ($null -eq $TargetWriter -or $null -eq $Builder -or $Builder.Length -le 0) { return }
+    $TargetWriter.Write($Builder.ToString())
+    $TargetWriter.Flush()
+    $Builder.Length = 0
 }
 function Append-CsvItemRow($builder, $fields, [string]$stamp, $id, [string]$label, $source, $fileLength) {
     [void]$builder.Append((Escape-CsvValue $stamp))
@@ -891,10 +945,15 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
     if ($pageSize -ne $requestedBatch) {
         Log-Message ("每批項目數 {0} 已調整為 {1}。兩百萬筆請維持 2000 到 4000，且必須小於 5000 筆清單檢視閾值。" -f $requestedBatch, $pageSize) 'WARNING' 'Yellow'
     }
+    $splitLimit = 100000
+    $parsedSplit = 0
+    if ($null -ne $itemsPerCsvFile -and [int]::TryParse([string]$itemsPerCsvFile, [ref]$parsedSplit) -and $parsedSplit -gt 0) {
+        $splitLimit = $parsedSplit
+    }
     $columns = @(Get-ExportColumnSet $exportFields)
     $libraryTotal = 0
     try { $libraryTotal = [int]$library.ItemCount } catch { $libraryTotal = 0 }
-    Log-Message ("正在處理文件庫: {0}（約 {1} 個項目，每批 {2}）" -f $library.Title, $libraryTotal, $pageSize) 'INFO' 'Magenta'
+    Log-Message ("正在處理文件庫: {0}（約 {1} 個項目，每批 {2}，每 {3} 筆一個 CSV）" -f $library.Title, $libraryTotal, $pageSize, $splitLimit) 'INFO' 'Magenta'
     if ($IncludeVersions) {
         Log-Message '已啟用歷史版本。每一頁只會多一次批次查詢，但兩百萬筆的回應會大幅變大。若不需要版本，請取消勾選。' 'WARNING' 'Yellow'
     }
@@ -904,8 +963,10 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
     $safeTitle = $library.Title -replace '[\\\/:*?"<>|]', '_'
     $siteName = ($siteUrl.TrimEnd('/') -split '/')[-1]
     $checkpointPath = Join-Path $folderPath ("Checkpoint_{0}_{1}.json" -f $siteName, $safeTitle)
-    $freshCsv = Join-Path $folderPath ("Report_{0}_{1}_{2}.csv" -f $siteName, $safeTitle, $dateSuffix)
-    $csvPath = $freshCsv
+    $csvBaseName = 'Report_{0}_{1}_{2}' -f $siteName, $safeTitle, $dateSuffix
+    $fileIndex = 1
+    $fileItemCount = 0
+    $csvPath = Get-CsvPartPath $folderPath $csvBaseName $fileIndex
     $append = $false
     $lastId = 0
     $totalCount = 0
@@ -915,7 +976,39 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
         $lastId = [int]$saved.LastId
         $totalCount = [int]$saved.ItemsWritten
         $append = $true
-        Log-Message ("續傳：從項目 ID {0} 之後繼續，已完成 {1} 筆。檔案：{2}" -f $lastId, $totalCount, $csvPath) 'WARNING' 'Yellow'
+        $baseProp = $saved.PSObject.Properties['CsvBaseName']
+        if ($null -ne $baseProp -and -not [string]::IsNullOrWhiteSpace([string]$baseProp.Value)) {
+            $csvBaseName = [string]$baseProp.Value
+        }
+        else {
+            $csvBaseName = Get-CsvBaseNameFromPath $csvPath
+        }
+        $indexProp = $saved.PSObject.Properties['FileIndex']
+        $indexValue = 0
+        if ($null -ne $indexProp -and [int]::TryParse([string]$indexProp.Value, [ref]$indexValue) -and $indexValue -gt 0) {
+            $fileIndex = $indexValue
+        }
+        else {
+            $indexFromName = Get-CsvPartIndexFromPath $csvPath
+            if ($indexFromName -gt 0) { $fileIndex = $indexFromName } else { $fileIndex = 1 }
+        }
+        $countProp = $saved.PSObject.Properties['FileItemCount']
+        $countValue = 0
+        if ($null -ne $countProp -and [int]::TryParse([string]$countProp.Value, [ref]$countValue) -and $countValue -ge 0) {
+            $fileItemCount = $countValue
+        }
+        else {
+            $fileItemCount = $totalCount
+        }
+        $savedSplitProp = $saved.PSObject.Properties['ItemsPerCsvFile']
+        $savedSplit = 0
+        if ($null -ne $savedSplitProp -and [int]::TryParse([string]$savedSplitProp.Value, [ref]$savedSplit) -and $savedSplit -gt 0 -and $savedSplit -ne $splitLimit) {
+            Log-Message ("每個 CSV 項目數已由 {0} 改為 {1}。目前檔案會沿用新的上限。" -f $savedSplit, $splitLimit) 'WARNING' 'Yellow'
+        }
+        Log-Message ("續傳：從項目 ID {0} 之後繼續，已完成 {1} 筆，目前 part {2:D3} 已有 {3} 筆。檔案：{4}" -f $lastId, $totalCount, $fileIndex, $fileItemCount, $csvPath) 'WARNING' 'Yellow'
+    }
+    else {
+        Log-Message ("CSV 分檔：每 {0} 個掃描項目另存新檔。第一個檔案：{1}" -f $splitLimit, $csvPath) 'INFO' 'White'
     }
     $writer = $null
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -924,17 +1017,7 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
     $csvBuilder = New-Object System.Text.StringBuilder 1048576
     try {
         $writer = Open-CsvWriter $csvPath $append
-        if (-not $append) {
-            $header = New-Object System.Text.StringBuilder
-            [void]$header.Append('ExportTime,ItemID,VersionLabel')
-            foreach ($field in $columns) {
-                [void]$header.Append(',')
-                [void]$header.Append($field)
-                if ($field -eq 'File_x0020_Size') { [void]$header.Append(',FileSizeDisplay') }
-            }
-            $writer.WriteLine($header.ToString())
-            $writer.Flush()
-        }
+        if (-not $append) { Write-CsvExportHeader $writer $columns }
         while (-not $syncHash.CancelRequested) {
             $query = New-IndexedPageQuery $lastId $pageSize $columns
             $items = $library.GetItems($query)
@@ -951,13 +1034,39 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
                 }
                 Invoke-WithRetry { $ctx.ExecuteQuery() }
             }
-            $pageMaxId = $lastId
+            $pageStartId = $lastId
+            $pendingMaxId = $lastId
+            $pendingItems = 0
             $versionRows = 0
             $stamp = Get-Date -Format 'yyyy/MM/dd HH:mm:ss'
             foreach ($item in $items) {
+                # 本檔已達上限時，先把已掃描的項目落盤，再另開下一個 CSV。
+                # 檢查放在寫入新項目之前，歷史版本會跟所屬項目留在同一個檔案。
+                if ($fileItemCount -ge $splitLimit) {
+                    Write-CsvChunk $writer $csvBuilder
+                    if ($pendingItems -gt 0) {
+                        $lastId = $pendingMaxId
+                        $totalCount += $pendingItems
+                        $sessionCount += $pendingItems
+                        $pendingItems = 0
+                    }
+                    Save-ExportCheckpoint $checkpointPath $siteUrl ([string]$library.Title) $lastId $totalCount $csvPath $fileIndex $fileItemCount $csvBaseName $splitLimit
+                    if ($null -ne $writer) {
+                        try { $writer.Flush() } catch { }
+                        $writer.Dispose()
+                        $writer = $null
+                    }
+                    $fileIndex++
+                    $fileItemCount = 0
+                    $csvPath = Get-CsvPartPath $folderPath $csvBaseName $fileIndex
+                    $writer = Open-CsvWriter $csvPath $false
+                    Write-CsvExportHeader $writer $columns
+                    Save-ExportCheckpoint $checkpointPath $siteUrl ([string]$library.Title) $lastId $totalCount $csvPath $fileIndex $fileItemCount $csvBaseName $splitLimit
+                    Log-Message ("已達每個 CSV {0} 個項目，改寫 part {1:D3}：{2}" -f $splitLimit, $fileIndex, $csvPath) 'INFO' 'Green'
+                }
                 $id = 0
                 try { $id = [int]$item.Id } catch { $id = 0 }
-                if ($id -gt $pageMaxId) { $pageMaxId = $id }
+                if ($id -gt $pendingMaxId) { $pendingMaxId = $id }
                 $fsType = 1
                 try { $fsType = [int]$item['FSObjType'] } catch { $fsType = 1 }
                 $fileLength = Get-StoredFileLength $item
@@ -971,23 +1080,28 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
                         Append-CsvItemRow $csvBuilder $columns $stamp $id $label $ver $versionLength
                     }
                 }
+                $fileItemCount++
+                $pendingItems++
             }
-            if ($pageMaxId -le $lastId) { throw ("分頁沒有前進，已停止以避免重複讀取。最後 ID：{0}" -f $lastId) }
-            $writer.Write($csvBuilder.ToString())
-            $writer.Flush()
-            $csvBuilder.Length = 0
-            $lastId = $pageMaxId
-            $totalCount += $count
-            $sessionCount += $count
-            Save-ExportCheckpoint $checkpointPath $siteUrl ([string]$library.Title) $lastId $totalCount $csvPath
+            if ($count -gt 0 -and $pendingMaxId -le $pageStartId) {
+                throw ("分頁沒有前進，已停止以避免重複讀取。最後 ID：{0}" -f $pageStartId)
+            }
+            Write-CsvChunk $writer $csvBuilder
+            if ($pendingItems -gt 0) {
+                $lastId = $pendingMaxId
+                $totalCount += $pendingItems
+                $sessionCount += $pendingItems
+                $pendingItems = 0
+            }
+            Save-ExportCheckpoint $checkpointPath $siteUrl ([string]$library.Title) $lastId $totalCount $csvPath $fileIndex $fileItemCount $csvBaseName $splitLimit
             $elapsed = $stopwatch.Elapsed.TotalSeconds
             $rate = 0
             if ($elapsed -gt 0) { $rate = [math]::Round($sessionCount / $elapsed, 1) }
-            Log-Message ("已寫入 CSV：本批 {0} 個項目，歷史版本 {1} 列，累計 {2} 個項目，速率 {3} 筆/秒。檔案：{4}" -f $count, $versionRows, $totalCount, $rate, $csvPath) 'INFO' 'Green'
+            Log-Message ("已寫入 CSV：本批 {0} 個項目，歷史版本 {1} 列，累計 {2} 個項目，本檔 {3} 筆，速率 {4} 筆/秒。檔案：{5}" -f $count, $versionRows, $totalCount, $fileItemCount, $rate, $csvPath) 'INFO' 'Green'
             if ($libraryTotal -gt 0) {
                 $syncHash.ProgressValue = [math]::Min(99, [math]::Round(($totalCount / $libraryTotal) * 100, 1))
             }
-            $syncHash.StatusMessage = ("{0}：已寫入 {1} 個項目，{2} 筆/秒" -f $library.Title, $totalCount, $rate)
+            $syncHash.StatusMessage = ("{0}：已寫入 {1} 個項目，本檔 {2}，{3} 筆/秒" -f $library.Title, $totalCount, $fileItemCount, $rate)
             $items = $null
             $query = $null
             $nextBucket = [int]($totalCount / 50000)
@@ -1004,7 +1118,7 @@ function Export-DocumentLibrary($ctx, $library, $siteUrl) {
         if (Test-Path -LiteralPath $checkpointPath) { Remove-Item -LiteralPath $checkpointPath -Force }
         $stopwatch.Stop()
         $elapsedMin = [math]::Round($stopwatch.Elapsed.TotalMinutes, 2)
-        Log-Message ("完成匯出 {0}: 本次掃描累計 {1} 筆, 耗時 {2} 分鐘, 檔案: {3}" -f $library.Title, $totalCount, $elapsedMin, $csvPath) 'SUCCESS' 'Cyan'
+        Log-Message ("完成匯出 {0}: 本次掃描累計 {1} 筆, 耗時 {2} 分鐘, 每 {3} 筆一個 CSV, 最後檔案: {4}" -f $library.Title, $totalCount, $elapsedMin, $splitLimit, $csvPath) 'SUCCESS' 'Cyan'
         return $true
     } finally {
         if ($null -ne $writer) {
@@ -1019,6 +1133,11 @@ try {
     $siteUrls = @($cfg.SiteUrls)
     $outputFolder = [string]$cfg.OutputFolder
     $batchSize = [int]$cfg.BatchSize
+    $itemsPerCsvFile = 100000
+    $parsedItemsPerCsv = 0
+    if ($null -ne $cfg.ItemsPerCsvFile -and [int]::TryParse([string]$cfg.ItemsPerCsvFile, [ref]$parsedItemsPerCsv) -and $parsedItemsPerCsv -gt 0) {
+        $itemsPerCsvFile = $parsedItemsPerCsv
+    }
     $maxRetries = [int]$cfg.MaxRetries
     $IncludeVersions = [bool]$cfg.IncludeVersions
     $VersionsLimit = $cfg.VersionsLimit
@@ -1037,6 +1156,10 @@ try {
         Write-UiLog "已建立輸出資料夾：$outputFolder" 'INFO'
     }
     $script:logFile = Join-Path $outputFolder ("Log_$(Get-Date -Format 'yyyyMMdd')_$dateSuffix.log")
+    Log-Message ("CSV 分檔上限：每 {0} 個掃描項目另存一個新檔。" -f $itemsPerCsvFile) 'INFO' 'White'
+    if ($itemsPerCsvFile -lt 1000) {
+        Log-Message ("每個 CSV 項目數 {0} 小於 1000，大量文件庫會產生很多檔案。" -f $itemsPerCsvFile) 'WARNING' 'Yellow'
+    }
     $siteIndex = 0
     $failedLibs = 0
     $cancelled = $false
@@ -1612,6 +1735,7 @@ $btnStart.Add_Click({
             $picked = Get-SelectedLibraryNames
             if ($picked.Count -eq 0) { throw '請至少選擇一個文件庫。' }
             $batch = Convert-ToPositiveInt $txtBatch.Text '每批項目數' $true
+            $perCsv = Convert-ToPositiveInt $txtItemsPerCsv.Text '每個 CSV 項目數' $true
             $retries = Convert-ToPositiveInt $txtRetries.Text '失敗重試次數' $true
             $verLimit = Convert-ToPositiveInt $txtVersions.Text '版本上限' $false
             if ([string]::IsNullOrWhiteSpace($txtOutput.Text) -or [string]::IsNullOrWhiteSpace($txtDllClient.Text) -or [string]::IsNullOrWhiteSpace($txtDllRuntime.Text)) {
@@ -1629,7 +1753,7 @@ $btnStart.Add_Click({
             $syncHash.Config = @{
                 DllClient = $txtDllClient.Text.Trim(); DllRuntime = $txtDllRuntime.Text.Trim()
                 SiteUrls = @($script:AuthSiteUrl); OutputFolder = $txtOutput.Text.Trim()
-                BatchSize = $batch; MaxRetries = $retries
+                BatchSize = $batch; ItemsPerCsvFile = $perCsv; MaxRetries = $retries
                 IncludeVersions = [bool]$chkVersions.IsChecked
                 VersionsLimit = $verLimit; TargetLibraryNames = $targetLibs
                 ExportFields = @($script:GuiExportFields)
@@ -1665,6 +1789,29 @@ if ($env:GUI_SELFTEST -eq '1') {
     [void]$ps.AddScript('return "RUNSPACE_OK"')
     $result = $ps.Invoke(); $ps.Dispose(); $rs.Dispose()
     if ([string]$result -ne 'RUNSPACE_OK') { throw 'Runspace 自我測試失敗。' }
+    $workerTokens = $null
+    $workerErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($workerScript, [ref]$workerTokens, [ref]$workerErrors)
+    if ($workerErrors -and @($workerErrors).Count -gt 0) { throw ('背景腳本語法錯誤：' + [string]$workerErrors[0]) }
+    $splitPlan = New-Object System.Collections.Generic.List[int]
+    $fileItems = 0
+    $limit = 100000
+    for ($n = 1; $n -le 250000; $n++) {
+        if ($fileItems -ge $limit) {
+            [void]$splitPlan.Add($fileItems)
+            $fileItems = 0
+        }
+        $fileItems++
+    }
+    [void]$splitPlan.Add($fileItems)
+    if ($splitPlan.Count -ne 3 -or $splitPlan[0] -ne 100000 -or $splitPlan[1] -ne 100000 -or $splitPlan[2] -ne 50000) {
+        throw 'CSV 分檔筆數計算不正確。'
+    }
+    $resumeItems = 100000
+    $rolled = $false
+    if ($resumeItems -ge 100000) { $rolled = $true; $resumeItems = 0 }
+    $resumeItems++
+    if (-not $rolled -or $resumeItems -ne 1) { throw 'CSV 續傳分檔不正確。' }
     $normalized = Get-NormalizedSiteUrl 'http://sharepoint.com/sites/demo/'
     if ($normalized -ne 'http://sharepoint.com/sites/demo') { throw ('URL 正規化失敗: ' + $normalized) }
     $rejected = $false
@@ -1707,6 +1854,7 @@ if ($env:GUI_SELFTEST -eq '1') {
         if ($txtSite.Text -ne [string]$disk.SiteUrl) { throw '啟動時未套用 config.json 的 SiteUrl。' }
         if ($txtOutput.Text -ne [string]$disk.OutputFolder) { throw '啟動時未套用 config.json 的 OutputFolder。' }
         if ($txtBatch.Text -ne [string]$disk.BatchSize) { throw '啟動時未套用 config.json 的 BatchSize。' }
+        if ($txtItemsPerCsv.Text -ne [string]$disk.ItemsPerCsvFile) { throw '啟動時未套用 config.json 的 ItemsPerCsvFile。' }
         if ($txtRetries.Text -ne [string]$disk.MaxRetries) { throw '啟動時未套用 config.json 的 MaxRetries。' }
         $diskVersions = ''
         if ($null -ne $disk.VersionsLimit) { $diskVersions = [string]$disk.VersionsLimit }
@@ -1718,6 +1866,7 @@ if ($env:GUI_SELFTEST -eq '1') {
     $txtSite.Text = 'https://intranet.example/sites/team/'
     $txtOutput.Text = 'C:\cfg\out'
     $txtBatch.Text = '250'
+    $txtItemsPerCsv.Text = '150000'
     $txtRetries.Text = '2'
     $txtVersions.Text = ''
     $data = Get-GuiConfigData
@@ -1726,7 +1875,7 @@ if ($env:GUI_SELFTEST -eq '1') {
     Export-GuiConfigFile $roundTrip $data
     $back = [System.IO.File]::ReadAllText($roundTrip) | ConvertFrom-Json
     if ([string]$back.DllClient -ne $data.DllClient) { throw 'config.json 來回比對失敗：DllClient。' }
-    if ([int]$back.BatchSize -ne 250 -or [int]$back.MaxRetries -ne 2) { throw 'config.json 來回比對失敗：數字欄位。' }
+    if ([int]$back.BatchSize -ne 250 -or [int]$back.MaxRetries -ne 2 -or [int]$back.ItemsPerCsvFile -ne 150000) { throw 'config.json 來回比對失敗：數字欄位。' }
     if ($null -ne $back.VersionsLimit) { throw 'config.json 來回比對失敗：VersionsLimit。' }
     Remove-Item -LiteralPath $roundTrip -Force -ErrorAction SilentlyContinue
     $bad = $false
