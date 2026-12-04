@@ -14,6 +14,8 @@
   - $IncludeVersions         -> ChkIncludeVersions
   - $VersionsLimit           -> TxtVersionsLimit（空白代表不限制）
   - $targetLibraryNames      -> 文件庫複選下拉（驗證通過後載入，預設全選）
+  - 匯出類型                -> 文件庫項目，或 Sharegate 格式的 Permission Matrix Report
+  - Permission Matrix       -> 欄位可複選；輸出 Permissions matrix report_網站_時間.xlsx
   - 匯出欄位            -> config.json 的 ExportFields；未指定時只輸出路徑、類型、大小、修改時間
   - 兩百萬筆            -> 依 ID 索引分頁、ViewFields 限縮、StreamWriter 串流寫入、每 N 筆分檔、checkpoint 續傳
   - 分頁查詢在背景 Runspace 執行，UI 只更新日誌與進度
@@ -142,8 +144,8 @@ Add-Type -AssemblyName System.Windows.Forms
 $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="匯出 SP2013 文件庫項目與版本"
-        Height="940" Width="1000" MinHeight="700" MinWidth="900"
+        Title="匯出 SP2013 文件庫項目與 Permission Matrix"
+        Height="980" Width="1080" MinHeight="700" MinWidth="900"
         WindowStartupLocation="CenterScreen" Background="#F3F3F3"
         FontFamily="Microsoft JhengHei UI" FontSize="13"
         UseLayoutRounding="True" SnapsToDevicePixels="True">
@@ -207,10 +209,10 @@ $xaml = @"
       <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
     </Grid.RowDefinitions>
     <StackPanel Grid.Row="0" Margin="0,0,0,12">
-      <TextBlock Text="匯出文件庫項目與歷史版本" FontSize="22" FontWeight="SemiBold" Foreground="#1A1A1A"/>
-      <TextBlock TextWrapping="Wrap" Margin="0,4,0,0" Foreground="#5F5F5F" FontSize="12" Text="先以目前 Windows 帳戶驗證一個 SharePoint 網站，再從下拉清單複選要掃瞄的文件庫。大量資料會在背景執行，視窗保持可回應。掃瞄項目每達「每個 CSV 項目數」就另存新的 CSV。"/>
+      <TextBlock Text="匯出文件庫項目或 Permission Matrix" FontSize="22" FontWeight="SemiBold" Foreground="#1A1A1A"/>
+      <TextBlock TextWrapping="Wrap" Margin="0,4,0,0" Foreground="#5F5F5F" FontSize="12" Text="先以目前 Windows 帳戶驗證一個 SharePoint 網站。匯出類型可選文件庫項目，或 Sharegate 格式的 Permission Matrix Report。大量資料會在背景執行，視窗保持可回應。"/>
     </StackPanel>
-    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" MaxHeight="500" Margin="0,0,0,12">
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" MaxHeight="640" Margin="0,0,0,12">
       <Border x:Name="FormRoot" Background="#FFFFFF" BorderBrush="#E5E5E5" BorderThickness="1" CornerRadius="8" Padding="16">
         <StackPanel>
           <TextBlock Text="SharePoint CSOM 組件" FontWeight="SemiBold" Margin="0,0,0,4"/>
@@ -235,6 +237,41 @@ $xaml = @"
             <Button x:Name="BtnAuthSite" Grid.Column="1" Content="驗證連線" Margin="0" MinWidth="110" Style="{StaticResource SecondaryButton}" ToolTip="使用目前 Windows 帳戶連接網站，成功後載入文件庫"/>
           </Grid>
           <TextBlock x:Name="TxtAuthResult" TextWrapping="Wrap" Foreground="#5F5F5F" FontSize="12" Text="尚未驗證。將使用目前 Windows 帳戶連線。"/>
+          <TextBlock Text="匯出類型" FontWeight="SemiBold" Margin="0,12,0,4"/>
+          <ComboBox x:Name="CmbExportMode" SelectedIndex="0" Height="32">
+            <ComboBoxItem Content="文件庫項目" Tag="DocumentItems"/>
+            <ComboBoxItem Content="Permission Matrix Report" Tag="PermissionMatrix"/>
+          </ComboBox>
+          <TextBlock Margin="0,4,0,0" Foreground="#5F5F5F" FontSize="12" TextWrapping="Wrap" Text="Permission Matrix 的欄位與列結構對照 Sharegate Permissions matrix report。繼承中的清單與文件庫只留一列；資料夾、文件與清單項目只輸出打破繼承的物件，權限等級以 X 表示。"/>
+          <StackPanel x:Name="PnlPermissionScope" Visibility="Collapsed">
+            <TextBlock Text="Permission Matrix 欄位（可複選）" FontWeight="SemiBold" Margin="0,12,0,4"/>
+            <Grid>
+              <ToggleButton x:Name="TglColumns" Style="{StaticResource DropDownToggle}">
+                <TextBlock x:Name="TxtColumnSummary" Text="已選全部欄位" TextTrimming="CharacterEllipsis"/>
+              </ToggleButton>
+              <Popup x:Name="PopColumns" Placement="Bottom" PlacementTarget="{Binding ElementName=TglColumns}" StaysOpen="True" AllowsTransparency="True" PopupAnimation="Fade">
+                <Border x:Name="BdColumnPopup" Background="#FFFFFF" BorderBrush="#D0D0D0" BorderThickness="1" CornerRadius="4" Padding="8" MaxHeight="320">
+                  <DockPanel>
+                    <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
+                      <Button x:Name="BtnColSelectAll" Content="全選" MinWidth="72" Style="{StaticResource SecondaryButton}"/>
+                      <Button x:Name="BtnColSelectNone" Content="全不選" MinWidth="72" Margin="0" Style="{StaticResource SecondaryButton}"/>
+                      <TextBlock x:Name="TxtColCount" VerticalAlignment="Center" Margin="8,0,0,0" Foreground="#5F5F5F"/>
+                    </StackPanel>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="240">
+                      <StackPanel x:Name="PnlColumns"/>
+                    </ScrollViewer>
+                  </DockPanel>
+                </Border>
+              </Popup>
+            </Grid>
+            <TextBlock Margin="0,4,0,0" Foreground="#5F5F5F" FontSize="12" TextWrapping="Wrap" Text="預設欄位與提供的 Sharegate Excel 相同。驗證網站後，會把該網站其他權限等級加進清單。"/>
+            <CheckBox x:Name="ChkPermSubsites" Content="包含子網站" IsChecked="True" Margin="0,8,0,0"/>
+            <CheckBox x:Name="ChkPermHidden" Content="包含隱藏與系統清單／文件庫（對照 Sharegate 範例）" IsChecked="True" Margin="0,4,0,0"/>
+            <CheckBox x:Name="ChkPermAdmins" Content="包含網站集合管理員（Principal type = Site collection administrator）" IsChecked="True" Margin="0,4,0,0"/>
+            <CheckBox x:Name="ChkPermExpand" Content="展開群組成員（SharePoint 群組，以及本機能查到的 AD 群組；Given through 顯示來源群組）" IsChecked="False" Margin="0,4,0,0"/>
+            <CheckBox x:Name="ChkPermInheritedItems" Content="也輸出仍繼承權限的資料夾與檔案（預設關閉，與 Sharegate 相同）" IsChecked="False" Margin="0,4,0,0"/>
+          </StackPanel>
+          <StackPanel x:Name="PnlDocumentScope">
           <TextBlock Text="文件庫（可複選）" FontWeight="SemiBold" Margin="0,12,0,4"/>
           <Grid>
             <ToggleButton x:Name="TglLibraries" Style="{StaticResource DropDownToggle}" IsEnabled="False">
@@ -256,6 +293,7 @@ $xaml = @"
             </Popup>
           </Grid>
           <TextBlock Margin="0,4,0,0" Foreground="#5F5F5F" FontSize="12" Text="驗證通過後才可複選，預設全選。變更網站 URL 後需要重新驗證。"/>
+          </StackPanel>
           <TextBlock Text="輸出資料夾" FontWeight="SemiBold" Margin="0,12,0,4"/>
           <Grid Margin="0,0,0,12">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -346,6 +384,30 @@ $txtItemsPerCsv = Get-Ctrl 'TxtItemsPerCsv'
 $txtRetries = Get-Ctrl 'TxtMaxRetries'
 $txtVersions = Get-Ctrl 'TxtVersionsLimit'
 $chkVersions = Get-Ctrl 'ChkIncludeVersions'
+$cmbExportMode = Get-Ctrl 'CmbExportMode'
+$pnlPermissionScope = Get-Ctrl 'PnlPermissionScope'
+$pnlDocumentScope = Get-Ctrl 'PnlDocumentScope'
+$tglColumns = Get-Ctrl 'TglColumns'
+$txtColumnSummary = Get-Ctrl 'TxtColumnSummary'
+$popColumns = Get-Ctrl 'PopColumns'
+$bdColumnPopup = Get-Ctrl 'BdColumnPopup'
+$btnColSelectAll = Get-Ctrl 'BtnColSelectAll'
+$btnColSelectNone = Get-Ctrl 'BtnColSelectNone'
+$txtColCount = Get-Ctrl 'TxtColCount'
+$pnlColumns = Get-Ctrl 'PnlColumns'
+$chkPermSubsites = Get-Ctrl 'ChkPermSubsites'
+$chkPermHidden = Get-Ctrl 'ChkPermHidden'
+$chkPermAdmins = Get-Ctrl 'ChkPermAdmins'
+$chkPermExpand = Get-Ctrl 'ChkPermExpand'
+$chkPermInheritedItems = Get-Ctrl 'ChkPermInheritedItems'
+$script:PermissionColumnDefaults = @(
+    'Row #', 'Type', 'Name', 'URL', 'Item path', 'Inheritance', 'Details', 'User/group', 'Principal type', 'Account name', 'Given through',
+    'Full Control', 'Design', 'Contribute', 'Edit', 'Read', 'Manage Hierarchy', 'Approve', 'Restricted Read', 'Restricted Interfaces for Translation',
+    'List Only', 'WebPart Editor', 'View Only', 'Documents Upload', 'Documents upload and edit', 'Read_Update', 'Document Upload and Edit and Approve'
+)
+$script:LastDiscoveredRoles = @()
+$script:PermissionColumnsWereSaved = $false
+$script:PendingPermissionConfig = $null
 $btnBrowseDllClient = Get-Ctrl 'BtnBrowseDllClient'
 $btnBrowseDllRuntime = Get-Ctrl 'BtnBrowseDllRuntime'
 $btnUseLocalIsapi = Get-Ctrl 'BtnUseLocalIsapi'
@@ -477,6 +539,8 @@ function Import-GuiConfigIntoUi {
     }
     $fieldProp = $cfg.PSObject.Properties['ExportFields']
     if ($null -ne $fieldProp -and $null -ne $fieldProp.Value) { $script:GuiExportFields = @($fieldProp.Value) }
+    $script:PendingPermissionConfig = $cfg
+    if (Test-Path function:Update-PermissionUiFromConfig) { Update-PermissionUiFromConfig }
     Write-LocalLog ("已載入設定：" + $script:GuiConfigPath) 'INFO'
 }
 function Get-GuiConfigData {
@@ -499,6 +563,13 @@ function Get-GuiConfigData {
         MaxRetries = $retries
         VersionsLimit = $verLimit
         ExportFields = @($script:GuiExportFields)
+        ExportMode = (Get-SelectedExportMode)
+        PermissionColumns = @((Get-SelectedPermissionColumns))
+        PermissionIncludeSubsites = [bool]$chkPermSubsites.IsChecked
+        PermissionIncludeHiddenLists = [bool]$chkPermHidden.IsChecked
+        PermissionIncludeSiteAdmins = [bool]$chkPermAdmins.IsChecked
+        PermissionExpandGroupMembers = [bool]$chkPermExpand.IsChecked
+        PermissionIncludeInheritedItems = [bool]$chkPermInheritedItems.IsChecked
     }
 }
 function Export-GuiConfigFile([string]$Path, $Data) {
@@ -1156,6 +1227,15 @@ try {
         Write-UiLog "已建立輸出資料夾：$outputFolder" 'INFO'
     }
     $script:logFile = Join-Path $outputFolder ("Log_$(Get-Date -Format 'yyyyMMdd')_$dateSuffix.log")
+    $exportMode = 'DocumentItems'
+    if ($null -ne $cfg.ExportMode -and -not [string]::IsNullOrWhiteSpace([string]$cfg.ExportMode)) { $exportMode = [string]$cfg.ExportMode }
+    if ($exportMode -eq 'PermissionMatrix') {
+        $matrixScript = Join-Path ([string]$cfg.ScriptRoot) 'PermissionMatrixReport.ps1'
+        if (-not (Test-Path -LiteralPath $matrixScript)) { throw "找不到 Permission Matrix 腳本：$matrixScript" }
+        . $matrixScript
+        Export-PermissionMatrixReport
+        return
+    }
     Log-Message ("CSV 分檔上限：每 {0} 個掃描項目另存一個新檔。" -f $itemsPerCsvFile) 'INFO' 'White'
     if ($itemsPerCsvFile -lt 1000) {
         Log-Message ("每個 CSV 項目數 {0} 小於 1000，大量文件庫會產生很多檔案。" -f $itemsPerCsvFile) 'WARNING' 'Yellow'
@@ -1385,11 +1465,157 @@ function Test-VisualInside($Source, $Parent) {
 }
 function Open-LibraryPopup {
     if (-not $tglLibraries.IsEnabled) { return }
+    if ($popColumns.IsOpen) { $popColumns.IsOpen = $false; $tglColumns.IsChecked = $false }
     $width = [double]$tglLibraries.ActualWidth
     if ($width -lt 280) { $width = 420 }
     $popLibraries.Width = $width
     $popLibraries.IsOpen = $true
 }
+function Get-ConfigBool($Config, [string]$Name, [bool]$Default) {
+    if ($null -eq $Config) { return $Default }
+    $prop = $Config.PSObject.Properties[$Name]
+    if ($null -eq $prop -or $null -eq $prop.Value) { return $Default }
+    $value = $prop.Value
+    if ($value -is [bool]) { return $value }
+    $parsed = $false
+    if ([bool]::TryParse([string]$value, [ref]$parsed)) { return $parsed }
+    return $Default
+}
+function Get-SelectedExportMode {
+    $item = $cmbExportMode.SelectedItem
+    if ($null -ne $item -and $null -ne $item.Tag) { return [string]$item.Tag }
+    return 'DocumentItems'
+}
+function Set-SelectedExportMode([string]$Mode) {
+    foreach ($item in @($cmbExportMode.Items)) {
+        if ([string]$item.Tag -eq $Mode) { $cmbExportMode.SelectedItem = $item; return }
+    }
+    $cmbExportMode.SelectedIndex = 0
+}
+function Update-ExportModeUi {
+    $matrix = (Get-SelectedExportMode) -eq 'PermissionMatrix'
+    if ($matrix) {
+        $pnlDocumentScope.Visibility = [System.Windows.Visibility]::Collapsed
+        $pnlPermissionScope.Visibility = [System.Windows.Visibility]::Visible
+        $chkVersions.Visibility = [System.Windows.Visibility]::Collapsed
+    }
+    else {
+        $pnlDocumentScope.Visibility = [System.Windows.Visibility]::Visible
+        $pnlPermissionScope.Visibility = [System.Windows.Visibility]::Collapsed
+        $chkVersions.Visibility = [System.Windows.Visibility]::Visible
+    }
+}
+function Update-ColumnSummary {
+    $selected = New-Object System.Collections.Generic.List[string]
+    $total = 0
+    foreach ($child in @($pnlColumns.Children)) {
+        if ($child -isnot [System.Windows.Controls.CheckBox]) { continue }
+        $total++
+        if ($child.IsChecked -eq $true) {
+            $name = [string]$child.Content
+            if (-not [string]::IsNullOrWhiteSpace($name)) { [void]$selected.Add($name) }
+        }
+    }
+    if ($total -eq 0) { $txtColCount.Text = '' } else { $txtColCount.Text = ('已選 {0} / {1}' -f $selected.Count, $total) }
+    if ($total -eq 0) { $txtColumnSummary.Text = '沒有欄位'; return }
+    if ($selected.Count -eq 0) { $txtColumnSummary.Text = '尚未選擇欄位'; return }
+    if ($selected.Count -eq $total) { $txtColumnSummary.Text = ('已選全部 {0} 個欄位' -f $total); return }
+    $preview = @($selected | Select-Object -First 3) -join '、'
+    if ($selected.Count -gt 3) { $preview = $preview + '...' }
+    $txtColumnSummary.Text = ('已選 {0} 個：{1}' -f $selected.Count, $preview)
+}
+function Add-PermissionColumn([string]$Title, [bool]$Selected) {
+    foreach ($child in @($pnlColumns.Children)) {
+        if ($child -is [System.Windows.Controls.CheckBox] -and [string]$child.Content -eq $Title) { return }
+    }
+    $checkBox = New-Object System.Windows.Controls.CheckBox
+    $checkBox.Content = $Title
+    $checkBox.IsChecked = $Selected
+    $checkBox.Margin = New-Object System.Windows.Thickness(2, 3, 2, 3)
+    $checkBox.FontSize = 13
+    $checkBox.Cursor = [System.Windows.Input.Cursors]::Hand
+    $checkBox.Add_Checked({ Update-ColumnSummary })
+    $checkBox.Add_Unchecked({ Update-ColumnSummary })
+    [void]$pnlColumns.Children.Add($checkBox)
+}
+function Get-SelectedPermissionColumns {
+    foreach ($child in @($pnlColumns.Children)) {
+        if ($child -isnot [System.Windows.Controls.CheckBox] -or $child.IsChecked -ne $true) { continue }
+        $name = [string]$child.Content
+        if (-not [string]::IsNullOrWhiteSpace($name)) { $name }
+    }
+}
+function Set-PermissionColumnChecks([bool]$Selected) {
+    foreach ($child in @($pnlColumns.Children)) {
+        if ($child -is [System.Windows.Controls.CheckBox]) { $child.IsChecked = $Selected }
+    }
+    Update-ColumnSummary
+}
+function Open-ColumnPopup {
+    if ($popLibraries.IsOpen) { $popLibraries.IsOpen = $false; $tglLibraries.IsChecked = $false }
+    $width = [double]$tglColumns.ActualWidth
+    if ($width -lt 280) { $width = 520 }
+    $popColumns.Width = $width
+    $popColumns.IsOpen = $true
+}
+function Update-PermissionUiFromConfig {
+    $cfg = $script:PendingPermissionConfig
+    $saved = @{}
+    $hasSaved = $false
+    if ($null -ne $cfg) {
+        $modeProp = $cfg.PSObject.Properties['ExportMode']
+        if ($null -ne $modeProp -and -not [string]::IsNullOrWhiteSpace([string]$modeProp.Value)) { Set-SelectedExportMode ([string]$modeProp.Value) }
+        $chkPermSubsites.IsChecked = Get-ConfigBool $cfg 'PermissionIncludeSubsites' $true
+        $chkPermHidden.IsChecked = Get-ConfigBool $cfg 'PermissionIncludeHiddenLists' $true
+        $chkPermAdmins.IsChecked = Get-ConfigBool $cfg 'PermissionIncludeSiteAdmins' $true
+        $chkPermExpand.IsChecked = Get-ConfigBool $cfg 'PermissionExpandGroupMembers' $false
+        $chkPermInheritedItems.IsChecked = Get-ConfigBool $cfg 'PermissionIncludeInheritedItems' $false
+        $prop = $cfg.PSObject.Properties['PermissionColumns']
+        if ($null -ne $prop -and $null -ne $prop.Value) {
+            $hasSaved = $true
+            foreach ($name in @($prop.Value)) {
+                $text = ([string]$name).Trim()
+                if (-not [string]::IsNullOrWhiteSpace($text)) { $saved[$text] = $true }
+            }
+        }
+    }
+    $script:PermissionColumnsWereSaved = $hasSaved
+    $pnlColumns.Children.Clear()
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($name in @($script:PermissionColumnDefaults)) { [void]$names.Add([string]$name) }
+    foreach ($name in @($saved.Keys)) { if (-not $names.Contains([string]$name)) { [void]$names.Add([string]$name) } }
+    foreach ($name in @($script:LastDiscoveredRoles)) {
+        $text = ([string]$name).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($text) -and -not $names.Contains($text)) { [void]$names.Add($text) }
+    }
+    foreach ($name in @($names)) {
+        $checked = $true
+        if ($hasSaved) { $checked = [bool]$saved.ContainsKey([string]$name) }
+        Add-PermissionColumn ([string]$name) $checked
+    }
+    Update-ColumnSummary
+    Update-ExportModeUi
+}
+function Add-DiscoveredPermissionRoles($Names) {
+    $script:LastDiscoveredRoles = @($Names)
+    $existing = @{}
+    foreach ($child in @($pnlColumns.Children)) {
+        if ($child -is [System.Windows.Controls.CheckBox]) { $existing[[string]$child.Content] = $true }
+    }
+    $added = 0
+    foreach ($name in @($Names)) {
+        $text = ([string]$name).Trim()
+        if ([string]::IsNullOrWhiteSpace($text) -or $text.StartsWith('System.') -or $existing.ContainsKey($text)) { continue }
+        Add-PermissionColumn $text (-not [bool]$script:PermissionColumnsWereSaved)
+        $existing[$text] = $true
+        $added++
+    }
+    if ($added -gt 0) {
+        Update-ColumnSummary
+        Write-LocalLog ("已加入網站上的其他權限等級 {0} 個。可在欄位下拉清單取消不要輸出的欄。" -f $added) 'INFO'
+    }
+}
+Update-PermissionUiFromConfig
 function Set-LibraryChecks([bool]$Selected) {
     foreach ($child in @($pnlLibraries.Children)) {
         if ($child -is [System.Windows.Controls.CheckBox]) { $child.IsChecked = $Selected }
@@ -1473,6 +1699,7 @@ try {
     $web = $ctx.Web
     $ctx.Load($web)
     $ctx.Load($web.Lists)
+    $ctx.Load($web.RoleDefinitions)
     $ctx.ExecuteQuery()
     $account = ''
     try {
@@ -1495,6 +1722,14 @@ try {
     foreach ($name in @($titles | Sort-Object -Unique)) {
         if (-not [string]::IsNullOrWhiteSpace([string]$name)) { [void]$ordered.Add([string]$name) }
     }
+    $roles = New-Object System.Collections.Generic.List[string]
+    foreach ($definition in $web.RoleDefinitions) {
+        $roleName = ''
+        try { $roleName = [string]$definition.Name } catch { $roleName = '' }
+        if ([string]::IsNullOrWhiteSpace($roleName)) { continue }
+        if ($roleName.StartsWith('System.')) { continue }
+        [void]$roles.Add($roleName.Trim())
+    }
     $siteTitle = [string]$web.Title
     if ([string]::IsNullOrWhiteSpace($siteTitle)) { $siteTitle = [string]$authSiteUrl }
     $syncHash.AuthResult = @{
@@ -1503,6 +1738,7 @@ try {
         SiteTitle = $siteTitle
         Account = $account
         Libraries = $ordered
+        RoleDefinitions = $roles
     }
     $syncHash.AuthMessage = '驗證成功'
     $syncHash.AuthState = 'Succeeded'
@@ -1575,6 +1811,7 @@ function Show-AuthResult {
         $script:AuthSiteUrl = [string]$result.SiteUrl
         $tglLibraries.IsEnabled = ($count -gt 0)
         Update-LibrarySummary
+        if ($result.RoleDefinitions) { Add-DiscoveredPermissionRoles $result.RoleDefinitions }
         $accountText = ''
         if (-not [string]::IsNullOrWhiteSpace([string]$result.Account)) { $accountText = '；帳戶 ' + [string]$result.Account }
         $txtAuthResult.Text = '驗證成功：' + [string]$result.SiteTitle + $accountText + '。可複選 ' + $count + ' 個文件庫。'
@@ -1583,6 +1820,7 @@ function Show-AuthResult {
         $script:LastStatus = '驗證成功'
         if ($count -eq 0) {
             $txtLibrarySummary.Text = '此網站沒有可匯出的文件庫'
+            if ((Get-SelectedExportMode) -eq 'PermissionMatrix') { return }
             [System.Windows.MessageBox]::Show($window, '已連接網站，但沒有可匯出的文件庫（文件庫範本且未隱藏）。', '驗證成功', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
         }
         return
@@ -1712,18 +1950,33 @@ $tglLibraries.Add_Checked({
     })
 $tglLibraries.Add_Unchecked({ if ($popLibraries.IsOpen) { $popLibraries.IsOpen = $false } })
 $popLibraries.Add_Closed({ if ($tglLibraries.IsChecked) { $tglLibraries.IsChecked = $false } })
+$btnColSelectAll.Add_Click({ Set-PermissionColumnChecks $true })
+$btnColSelectNone.Add_Click({ Set-PermissionColumnChecks $false })
+$tglColumns.Add_Checked({ if (-not $popColumns.IsOpen) { Open-ColumnPopup } })
+$tglColumns.Add_Unchecked({ if ($popColumns.IsOpen) { $popColumns.IsOpen = $false } })
+$popColumns.Add_Closed({ if ($tglColumns.IsChecked) { $tglColumns.IsChecked = $false } })
+$cmbExportMode.Add_SelectionChanged({ Update-ExportModeUi })
 $window.Add_PreviewMouseDown({
-        if (-not $popLibraries.IsOpen) { return }
         $source = $_.OriginalSource -as [System.Windows.DependencyObject]
-        if ($source -and (Test-VisualInside $source $bdLibraryPopup)) { return }
-        if ($source -and (Test-VisualInside $source $tglLibraries)) { return }
-        $popLibraries.IsOpen = $false
-        $tglLibraries.IsChecked = $false
+        if ($popLibraries.IsOpen) {
+            $insideLib = $false
+            if ($source -and (Test-VisualInside $source $bdLibraryPopup)) { $insideLib = $true }
+            if ($source -and (Test-VisualInside $source $tglLibraries)) { $insideLib = $true }
+            if (-not $insideLib) { $popLibraries.IsOpen = $false; $tglLibraries.IsChecked = $false }
+        }
+        if ($popColumns.IsOpen) {
+            $insideCol = $false
+            if ($source -and (Test-VisualInside $source $bdColumnPopup)) { $insideCol = $true }
+            if ($source -and (Test-VisualInside $source $tglColumns)) { $insideCol = $true }
+            if (-not $insideCol) { $popColumns.IsOpen = $false; $tglColumns.IsChecked = $false }
+        }
     })
 $window.Add_PreviewKeyDown({
-        if ($_.Key -eq 'Escape' -and $popLibraries.IsOpen) {
+        if ($_.Key -eq 'Escape' -and ($popLibraries.IsOpen -or $popColumns.IsOpen)) {
             $popLibraries.IsOpen = $false
             $tglLibraries.IsChecked = $false
+            $popColumns.IsOpen = $false
+            $tglColumns.IsChecked = $false
             $_.Handled = $true
         }
     })
@@ -1732,8 +1985,14 @@ $btnStart.Add_Click({
             if ($script:WatchAuth -or [string]$syncHash.AuthState -eq 'Running') { throw '網站驗證仍在進行，請稍候。' }
             $siteUrl = Get-NormalizedSiteUrl $txtSite.Text
             if (-not $script:AuthVerified -or $script:AuthSiteUrl -ne $siteUrl) { throw '請先按「驗證連線」，確認目前 Windows 帳戶可以連接此網站。' }
+            $exportMode = Get-SelectedExportMode
             $picked = Get-SelectedLibraryNames
-            if ($picked.Count -eq 0) { throw '請至少選擇一個文件庫。' }
+            $permColumns = @()
+            if ($exportMode -eq 'PermissionMatrix') {
+                $permColumns = @(Get-SelectedPermissionColumns)
+                if ($permColumns.Count -eq 0) { throw '請至少選擇一個 Permission Matrix 欄位。' }
+            }
+            elseif ($picked.Count -eq 0) { throw '請至少選擇一個文件庫。' }
             $batch = Convert-ToPositiveInt $txtBatch.Text '每批項目數' $true
             $perCsv = Convert-ToPositiveInt $txtItemsPerCsv.Text '每個 CSV 項目數' $true
             $retries = Convert-ToPositiveInt $txtRetries.Text '失敗重試次數' $true
@@ -1743,7 +2002,10 @@ $btnStart.Add_Click({
             }
             $popLibraries.IsOpen = $false
             $tglLibraries.IsChecked = $false
-            $targetLibs = $picked.ToArray()
+            $popColumns.IsOpen = $false
+            $tglColumns.IsChecked = $false
+            $targetLibs = @()
+            if ($null -ne $picked) { $targetLibs = $picked.ToArray() }
             $syncHash.CancelRequested = $false
             $syncHash.WorkerState = 'Running'
             $syncHash.WorkerMessage = ''
@@ -1757,10 +2019,18 @@ $btnStart.Add_Click({
                 IncludeVersions = [bool]$chkVersions.IsChecked
                 VersionsLimit = $verLimit; TargetLibraryNames = $targetLibs
                 ExportFields = @($script:GuiExportFields)
+                ExportMode = $exportMode
+                ScriptRoot = $script:GuiScriptRoot
+                PermissionColumns = $permColumns
+                IncludeSubsites = [bool]$chkPermSubsites.IsChecked
+                IncludeHiddenLists = [bool]$chkPermHidden.IsChecked
+                IncludeSiteAdmins = [bool]$chkPermAdmins.IsChecked
+                ExpandGroupMembers = [bool]$chkPermExpand.IsChecked
+                IncludeInheritedItems = [bool]$chkPermInheritedItems.IsChecked
             }
             $formRoot.IsEnabled = $false; $btnStart.IsEnabled = $false; $btnCancel.IsEnabled = $true
             $script:WatchWorker = $true; $prgMain.Value = 0
-            Write-LocalLog '開始匯出文件庫項目。' 'INFO'
+            if ($exportMode -eq 'PermissionMatrix') { Write-LocalLog '開始匯出 Permission Matrix Report。' 'INFO' } else { Write-LocalLog '開始匯出文件庫項目。' 'INFO' }
             Start-BackgroundWorker
         }
         catch {
@@ -1881,6 +2151,25 @@ if ($env:GUI_SELFTEST -eq '1') {
     $bad = $false
     try { Convert-ToPositiveInt '0' '每批項目數' $true | Out-Null } catch { $bad = $true }
     if (-not $bad) { throw '應拒絕 0 的每批項目數。' }
+    $matrixPath = Join-Path $script:GuiScriptRoot 'PermissionMatrixReport.ps1'
+    if (-not (Test-Path -LiteralPath $matrixPath)) { throw '缺少 PermissionMatrixReport.ps1' }
+    $matrixTokens = $null
+    $matrixErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($matrixPath, [ref]$matrixTokens, [ref]$matrixErrors)
+    if ($matrixErrors -and @($matrixErrors).Count -gt 0) { throw ('Permission Matrix 語法錯誤：' + [string]$matrixErrors[0]) }
+    Set-SelectedExportMode 'PermissionMatrix'
+    if ((Get-SelectedExportMode) -ne 'PermissionMatrix') { throw '無法切換 Permission Matrix。' }
+    if ($pnlPermissionScope.Visibility -ne [System.Windows.Visibility]::Visible) { throw 'Permission Matrix 面板未顯示。' }
+    if ($pnlDocumentScope.Visibility -ne [System.Windows.Visibility]::Collapsed) { throw '文件庫面板在 Permission Matrix 模式仍顯示。' }
+    Add-PermissionColumn 'SelfTest Role' $false
+    foreach ($child in @($pnlColumns.Children)) {
+        if ([string]$child.Content -eq 'SelfTest Role') { $child.IsChecked = $true }
+    }
+    $selectedColumns = @(Get-SelectedPermissionColumns)
+    if ($selectedColumns -notcontains 'SelfTest Role') { throw '欄位複選失敗。' }
+    if ($selectedColumns[0] -ne 'Row #') { throw '欄位順序應以 Row # 開始。' }
+    Set-SelectedExportMode 'DocumentItems'
+    if ($pnlDocumentScope.Visibility -ne [System.Windows.Visibility]::Visible) { throw '文件庫面板未顯示。' }
     Write-Output 'SELFTEST_OK'; $window.Close(); return
 }
 $timer.Start(); $null = $window.ShowDialog()
